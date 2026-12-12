@@ -1,0 +1,443 @@
+import argparse
+from datetime import datetime, timezone
+from urllib.request import urlopen
+import os
+from kilo_chain import (
+    Account, D, Path, json, time, keccak, to_checksum_address,
+    W, U, B, P, K, M, O, SIZE, WEI, PRODUCT, read, rpc, tx, rawcall,
+    estimate, bnb, usdt, position, fee, request_index, request_active, validate_wallet, rpc_request,
+)
+from kilo_signals import Candle, STEP, ema_scalping, defer_conflicting_entries
+
+TRIGGER = '0x256035e9099c266f2a9bd3bdebc4c3f5a623eaeb'
+BOOK = '0x746c180268825b52fc5ea8057ecf3768037692e2'
+CREATE_STOP = 'CreateDecreaseOrderV3(address,uint256,uint256,uint256,bool,uint256,bool,uint256,bytes)'
+EXECUTE_STOP = 'ExecuteDecreaseOrder(address,uint256,uint256,uint256,bool,uint256,bool,uint256,uint256)'
+EXECUTE_CLOSE = 'ExecuteDecreasePositionV3(address,uint256,uint256,bool,uint256,uint256,uint256,uint256,uint256,bytes)'
+WALLET_TOPIC = '0x'+W[2:].zfill(64)
+PRODUCT_TYPES = ['uint256', 'address', 'uint256', 'uint256', 'uint256', 'bool'] + ['uint256'] * 6
+DEPOSIT_TOPICS = ['0x'+keccak(text='Transfer(address,address,uint256)').hex(),
+                  None, '0x'+W[2:].zfill(64)]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def save(path, record):
+    temp = path.with_suffix('.tmp')
+    with temp.open('w') as stream:
+        json.dump(record, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp.replace(path)
+
+
+def pending_kilo_request():
+    for direction in ('increase', 'decrease'):
+        index = request_index(direction)
+        if index and request_active(direction, index):
+            return True
+    return False
+
+
+def entry_blocked():
+    if position() or pending_kilo_request():
+        return True
+    open_orders, = read(BOOK, 'accountOrderSize(address)', ['uint256'], ['address'], [W])
+    return bool(open_orders)
+
+
+def product():
+    p = read(M, 'getProduct(uint256)', PRODUCT_TYPES, ['uint256'], [PRODUCT])
+    if not p[5] or p[1].lower() != O:
+        raise RuntimeError('KiloEx product or oracle changed')
+    return p
+
+
+def funded_amount(margin, leverage, rate):
+    commission = (margin * leverage * rate + SIZE**2 - 1) // SIZE**2
+    return (margin + commission) * (WEI // SIZE)
+
+
+def signal():
+    url = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit=502'
+    with urlopen(url, timeout=7) as response:
+        rows = json.load(response)
+    cutoff = int(time.time() * 1000) // STEP * STEP
+    candles = [Candle(row[6]+1, *map(float, row[1:6])) for row in rows if row[6]+1 <= cutoff][-500:]
+    if (len(candles) != 500 or candles[-1].time != cutoff
+            or any(b.time-a.time != STEP for a,b in zip(candles, candles[1:]))):
+        raise RuntimeError('15-minute candle history is incomplete')
+    return list(defer_conflicting_entries(candles, ema_scalping(
+        candles, trend_confirm_short_exit=True)))[-1]
+
+
+def mark():
+    _, price, _, updated, _ = read(O, 'latestRoundData()',
+                                  ['uint80','int256','uint256','uint256','uint80'])
+    if price <= 0 or not -3 <= time.time()-updated <= 300:
+        raise RuntimeError(f'BNB oracle stale ({int(time.time()-updated)} seconds)')
+    return price
+
+
+def topic(signature):
+    return '0x'+keccak(text=signature).hex()
+
+
+def words(log):
+    data = bytes.fromhex(log['data'][2:])
+    return [int.from_bytes(data[i:i+32], 'big') for i in range(0,len(data),32)]
+
+
+def matching_logs(address, signature, start):
+    latest = int(rpc('eth_blockNumber'),16)
+    for end in range(latest, start-1, -2000):
+        body = {'jsonrpc':'2.0','id':1,'method':'eth_getLogs','params':[{
+            'address':address,'fromBlock':hex(max(start,end-1999)), 'toBlock':hex(end),
+            'topics':[topic(signature),WALLET_TOPIC]}]}
+        reply = rpc_request(body)
+        if "error" in reply:
+            raise RuntimeError("Could not read BNB Chain logs")
+        logs = reply["result"]
+        yield from reversed(logs)
+
+
+def stop_order(index):
+    return read(BOOK,'getDecreaseOrder(address,uint256)',
+                ['uint256','uint256','bool','uint256','bool','uint256'],
+                ['address','uint256'],[W,index])
+
+
+def stop_fees():
+    fees = read(TRIGGER,'minExecutionFees()',['uint256','uint256'])
+    if not all(0 < value <= 2 * 10**14 for value in fees):
+        raise RuntimeError('Unexpected KiloEx stop execution fees')
+    if read(TRIGGER,'positionRouter()',['address'])[0].lower() != K:
+        raise RuntimeError('KiloEx stop router changed')
+    if read(TRIGGER,'orderBook()',['address'])[0].lower() != BOOK:
+        raise RuntimeError('KiloEx stop order book changed')
+    return fees
+
+
+class Bot:
+    def __init__(self, args):
+        validate_wallet()
+        self.auto_fund_bnb = args.auto_fund_bnb
+        self.margin = int(args.margin_usdt * SIZE)
+        self.leverage = int(args.leverage * SIZE)
+        self.stop_bps = args.stop_bps
+        self.reserve = int(args.reserve_bnb * WEI)
+        self.base = Path(os.environ['STATE_DIRECTORY'])
+        self.path = self.base / 'kilo-state.json'
+        self.status_path = self.base / 'kilo-status.json'
+        self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.point = None
+        self.price = None
+        self.pos = None
+        self.balance = None
+        self.signer = None
+        if int(rpc('eth_chainId'),16) != 56:
+            raise RuntimeError('Expected BNB Chain')
+        p = product()
+        if not (SIZE <= self.margin and p[2] <= self.leverage <= p[3]
+                and 0 < self.stop_bps < 10000 and self.reserve >= 10**15):
+            raise RuntimeError('Invalid KiloEx configuration')
+        if not args.check:
+            creds = Path(os.environ['CREDENTIALS_DIRECTORY'])
+            key = Account.decrypt(json.loads((creds/'wallet-keyfile').read_text()),
+                                  (creds/'wallet-password').read_text().rstrip('\r\n'))
+            self.signer = Account.from_key(key)
+            if self.signer.address.lower() != W:
+                raise RuntimeError('Unexpected wallet')
+
+    def persist(self):
+        save(self.path, self.state)
+
+    def status(self, phase, error=None):
+        order = self.state.get('order', {})
+        save(self.status_path, dict(updated=now(), phase=phase, error=error, bot='perpbnbbot',
+             margin=self.margin, leverage=self.leverage, price=self.price,
+             stop_bps=self.stop_bps, position=self.pos, usdt=self.balance,
+             trend=None if self.point is None else self.point.side,
+             pending={k:order[k] for k in ('step','hash','index','reason') if k in order},
+             native_stop=self.state.get('stop'), last_open=self.state.get('last_open'), last_close=self.state.get('last_close')))
+
+    def submit(self, step, item, **metadata):
+        rawcall(item)
+        gas, gas_price = estimate(item, 1_000_000 if step == "open" else 650_000)
+        value = int(item['value'],16)
+        balance = bnb()
+        if balance < value + gas * gas_price + (self.reserve if step != 'close' else 0):
+            raise RuntimeError('Insufficient BNB for transaction and closing reserve')
+        nonce = int(rpc('eth_getTransactionCount',W,'latest'),16)
+        if nonce != int(rpc('eth_getTransactionCount',W,'pending'),16):
+            raise RuntimeError('Wallet has a pending transaction')
+        signed = self.signer.sign_transaction(dict(to=to_checksum_address(item['to']),
+            data=item['data'], value=value, chainId=56, nonce=nonce, gas=gas, gasPrice=gas_price))
+        h = '0x'+bytes(signed.hash).hex()
+        self.state['order'] = dict(step=step, hash=h, nonce=nonce, **metadata)
+        self.persist()
+        print(f'{now()} {step} submitted {h}', flush=True)
+        got = rpc('eth_sendRawTransaction','0x'+bytes(signed.raw_transaction).hex())
+        if got.lower() != h:
+            raise RuntimeError('Unexpected transaction hash')
+
+    def register_stop(self, receipt, order):
+        stops = [log for log in receipt['logs'] if log['address'].lower() == BOOK
+                 and log['topics'][:2] == [topic(CREATE_STOP), WALLET_TOPIC]]
+        if len(stops) != 1:
+            raise RuntimeError('Opening receipt lacks a unique native stop order')
+        index, product_id, _, long, trigger, above, *_ = words(stops[0])
+        if (product_id, bool(long), trigger, bool(above)) != (
+                PRODUCT, order['long'], order['trigger'], not order['long']):
+            raise RuntimeError('Native stop event differs from the order')
+        self.state['stop'] = dict(index=index, price=trigger,
+                                  start=int(receipt['blockNumber'],16))
+        self.persist()
+
+    def record_close(self, order=None, start=None):
+        stop = self.state.get('stop')
+        fill = None
+        if order:
+            fill = next((log for log in matching_logs(K,EXECUTE_CLOSE,start)
+                         if words(log)[0] == PRODUCT and words(log)[5] == order['index']), None)
+        if fill is None and stop:
+            fill = next((log for log in matching_logs(BOOK,EXECUTE_STOP,start or stop['start'])
+                         if words(log)[:2] == [stop['index'],PRODUCT]), None)
+        if fill is None:
+            raise RuntimeError('Awaiting confirmed KiloEx closing event')
+        fill_hash = fill['transactionHash']
+        receipt = rpc('eth_getTransactionReceipt', fill_hash)
+        if not receipt:
+            raise RuntimeError('Awaiting keeper settlement receipt')
+        transfers = [int(log['data'],16) for log in receipt['logs']
+                     if log['address'].lower() == U and len(log['topics']) == 3
+                     and log['topics'][0] == DEPOSIT_TOPICS[0]
+                     and log['topics'][2] == WALLET_TOPIC]
+        credit = sum(transfers)
+        entry_cost = self.state.get('last_open', {}).get('cost')
+        self.state['last_close'] = dict(time=now(), tx=fill_hash, credit=credit,
+            pnl=None if entry_cost is None else credit-entry_cost, confirmed=credit>0,
+            reason='Native stop loss' if fill['address'].lower() == BOOK else order['reason'])
+        if not credit:
+            self.state['blocked'] = 'Close recorded but no USDT payout was found in the keeper receipt'
+        self.persist()
+
+    def settle(self):
+        order = self.state.get('order')
+        if not order:
+            return False
+        step = order['step']
+        receipt = rpc('eth_getTransactionReceipt', order['hash'])
+        if not receipt:
+            return True
+        if int(receipt['status'],16) != 1:
+            self.state['blocked'] = f'{step} reverted: {order["hash"]}'
+        elif step == 'swap':
+            if self.balance != order['target']:
+                self.state['blocked'] = 'USDT swap balance differs from exact output'
+            else:
+                self.state['startup_funded'] = True
+        elif step == 'cancel_stop':
+            if stop_order(order['index'])[0]:
+                raise RuntimeError('Native stop cancellation is not confirmed')
+            self.state.pop('stop',None)
+        elif step in ('open','close'):
+            direction = 'increase' if step == 'open' else 'decrease'
+            if step == 'open' and not self.state.get('stop'):
+                self.register_stop(receipt,order)
+            if request_active(direction, order['index']):
+                return True
+            positions = position()
+            self.pos = positions[0] if len(positions) == 1 else None
+            if len(positions) > 1:
+                raise RuntimeError("Multiple KiloEx BNB positions after keeper settlement")
+            self.balance = usdt()
+            if step == 'open':
+                if (not self.pos or self.pos['long'] != order['long']
+                        or self.pos['margin'] != self.margin or self.pos['leverage'] != self.leverage):
+                    self.state['blocked'] = 'Keeper did not confirm expected opening fill'
+                else:
+                    self.state['last_open'] = dict(self.pos, time=now(), tx=order['hash'], cost=order['balance']-self.balance)
+                    self.state['entered'] = True
+                    self.state['side'] = 1 if self.pos['long'] else -1
+            else:
+                if self.pos:
+                    self.state['blocked'] = 'Keeper did not confirm a full close'
+                else:
+                    self.record_close(order,int(receipt['blockNumber'],16))
+        del self.state['order']
+        self.persist()
+        return False
+
+    def order(self, step, is_long, reason):
+        if step == 'open' and entry_blocked():
+            self.status('Entry blocked: KiloEx position or order exists')
+            return False
+        ef = fee()
+        if not 0 < ef <= 2 * 10**14:
+            raise RuntimeError('Unexpected KiloEx execution fee')
+        for direction in ('increase', 'decrease'):
+            index = request_index(direction)
+            if index and request_active(direction,index):
+                raise RuntimeError(f'Untracked pending KiloEx {direction} request')
+        if step == 'open':
+            ef, stop_fee = stop_fees()
+            trigger = self.price*(10000-self.stop_bps if is_long else 10000+self.stop_bps)//10000
+            types = ['uint256','uint256','uint256','bool','uint256','uint256','bytes32','uint256','uint256','bytes']
+            values = [PRODUCT,self.margin,self.leverage,is_long,
+                      self.price*(1005 if is_long else 995)//1000,ef,bytes(32),trigger,0,bytes(1)]
+            method, direction = 'createIncreasePositionWithCloseTriggerOrdersV3', 'increase'
+            destination, value = TRIGGER, ef+stop_fee
+        else:
+            types = ['uint256','uint256','bool','uint256','uint256','bytes']
+            values = [PRODUCT,self.pos['margin'],is_long,
+                      self.price*(990 if is_long else 1010)//1000,ef,bytes(1)]
+            method, direction = 'createDecreasePositionV3', 'decrease'
+            destination, value = K, ef
+            trigger = None
+        index = request_index(direction)+1
+        self.submit(step, tx(destination,method+'('+','.join(types)+')',types,values,value),
+                    index=index, reason=reason, long=is_long, balance=self.balance, trigger=trigger)
+        return True
+
+    def fund(self, required):
+        target = required + WEI // 10
+        out = target - self.balance
+        amounts, = read(P,'getAmountsIn(uint256,address[])',['uint256[]'],
+                        ['uint256','address[]'],[out,[B,U]])
+        value = (amounts[0]*1005+999)//1000
+        if value * self.price > out * SIZE * 103 // 100:
+            raise RuntimeError('BNB/USDT swap estimate exceeds oracle value by more than 3%')
+        deadline = int(rpc('eth_getBlockByNumber','latest',False)['timestamp'],16)+90
+        self.submit('swap',tx(P,'swapETHForExactTokens(uint256,address[],address,uint256)',
+                    ['uint256','address[]','address','uint256'],[out,[B,U],W,deadline],value),
+                    target=target)
+
+    def run_once(self, check=False):
+        found = position()
+        if len(found) > 1:
+            raise RuntimeError('Multiple open KiloEx BNB positions')
+        self.pos = found[0] if found else None
+        self.balance = usdt()
+        if not check and self.settle():
+            self.status('Waiting for on-chain order confirmation')
+            return
+        if self.state.get('blocked'):
+            raise RuntimeError(self.state['blocked'])
+        if not check and pending_kilo_request():
+            self.status('Holding existing KiloEx order')
+            return
+        if not self.pos and not check and self.state.get('stop'):
+            stop = self.state['stop']
+            last_open = self.state.get('last_open', {}).get('time','')
+            last_close = self.state.get('last_close', {}).get('time','')
+            if last_open > last_close:
+                self.record_close()
+                if self.state.get('blocked'):
+                    raise RuntimeError(self.state['blocked'])
+            if stop_order(stop['index'])[0]:
+                self.submit('cancel_stop',tx(BOOK,'cancelDecreaseOrder(uint256)',
+                            ['uint256'],[stop['index']]),index=stop['index'])
+                self.status('Cancelling unused native stop')
+                return
+            del self.state['stop']
+            self.persist()
+        if not check and read(U,'allowance(address,address)',['uint256'],
+                              ['address','address'],[W,TRIGGER])[0]:
+            self.submit('revoke_trigger_allowance',tx(U,'approve(address,uint256)',
+                        ['address','uint256'],[TRIGGER,0]))
+            self.status('Removing unused USDT allowance')
+            return
+        self.price = mark()
+        stopped = False
+        if self.pos:
+            sign = 1 if self.pos['long'] else -1
+            stopped = sign*(self.pos['price']-self.price)*10000 >= self.pos['price']*self.stop_bps
+            native = self.state.get('stop')
+            native_live = native and stop_order(native['index'])[0] == PRODUCT
+            if stopped and not check and not native_live:
+                self.order('close', self.pos['long'], 'Stop loss')
+                self.status('Stop close requested')
+                return
+        cutoff = int(time.time()*1000)//STEP*STEP
+        if self.point is None or cutoff != self.point.time:
+            self.point = signal()
+        side = self.point.side
+        if check:
+            print(json.dumps(dict(position=self.pos, margin=self.margin, leverage=self.leverage,
+                usdt=self.balance, bnb=bnb(), price=self.price, signal=side,
+                execution_fee=fee(), native_stop_fees=stop_fees(), stop_breached=stopped)))
+            return
+        if self.pos:
+            if not self.state.get('entered'):
+                self.state.update(entered=True, side=sign)
+                self.persist()
+            if not native_live:
+                self.order('close',self.pos['long'],'Native protection missing')
+                self.status('Closing position without verified native protection')
+                return
+            self.status('Holding existing position; native stop remains active')
+            return
+        if self.state.get('last_open') and not self.state.get('last_close'):
+            raise RuntimeError('Position disappeared outside a tracked close')
+        if self.state.get('last_open', {}).get('time','') > self.state.get('last_close', {}).get('time',''):
+            raise RuntimeError('Position disappeared outside a tracked close')
+        if not side or (self.state.get('entered') and
+                       (side == self.state.get('side') or not self.point.allow_open)):
+            self.status('Flat, waiting for fresh trend')
+            return
+        if entry_blocked():
+            self.status('Entry blocked: KiloEx position or order exists')
+            return
+        required = funded_amount(self.margin, self.leverage, product()[4])
+        if self.balance < required:
+            if not self.auto_fund_bnb or self.state.get('entered') or self.state.get('startup_funded'):
+                self.status('Flat, insufficient USDT for configured margin and fee')
+                return
+            self.fund(required)
+            self.status('BNB to USDT funding swap requested')
+            return
+        allowance = read(U,'allowance(address,address)',['uint256'],['address','address'],[W,K])[0]
+        if allowance != required:
+            self.submit('approve',tx(U,'approve(address,uint256)',['address','uint256'],[K,required]))
+            self.status('USDT approval requested')
+            return
+        if self.order('open', side == 1, 'EMA trend'):
+            self.status('Opening order requested')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--margin-usdt', type=D, default=D('30'))
+    parser.add_argument('--leverage', type=D, default=D('10'))
+    parser.add_argument('--stop-bps', type=int, default=100)
+    parser.add_argument('--reserve-bnb', type=D, default=D('0.005'))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check', action='store_true', help='Read-only, no key required')
+    mode.add_argument('--live', action='store_true', help='Enable real on-chain transactions')
+    parser.add_argument('--auto-fund-bnb', action='store_true', help='Allow a one-time BNB-to-USDT swap')
+    args = parser.parse_args()
+    bot = Bot(args)
+    if args.check:
+        if bot.state.get('order'):
+            raise RuntimeError('Existing bot transaction in progress')
+        bot.run_once(check=True)
+        return
+    observe_first = True
+    while True:
+        try:
+            if observe_first:
+                bot.run_once(check=True)
+                observe_first = False
+            else:
+                bot.run_once()
+        except Exception as error:
+            print(f'{now()} {error}', flush=True)
+            bot.status('Needs attention', str(error))
+        time.sleep(5)
+
+
+if __name__ == '__main__':
+    main()
