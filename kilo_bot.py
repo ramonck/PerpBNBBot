@@ -300,6 +300,8 @@ class Bot:
         elif step == 'gas_swap':
             self.state.pop('gas', None)
             self.state['gas_last'] = time.time()
+            spent = order['balance'] - self.balance if order.get('balance') is not None else None
+            self.log_history('gas', dict(time=now(), tx=order['hash'], bnb=order.get('out'), usdt=spent))
             print(f'{now()} BNB gas top-up settled {order["hash"]}', flush=True)
         elif step == 'cancel_stop':
             if stop_order(order['index'])[0]:
@@ -421,7 +423,8 @@ class Bot:
         deadline = int(rpc('eth_getBlockByNumber','latest',False)['timestamp'],16)+90
         self.submit('gas_swap',tx(P,'swapTokensForExactETH(uint256,uint256,address[],address,uint256)',
                     ['uint256','uint256','address[]','address','uint256'],
-                    [gas['out'],gas['max_in'],[U,B],W,deadline]))
+                    [gas['out'],gas['max_in'],[U,B],W,deadline]),
+                    out=gas['out'], balance=self.balance)
         return 'BNB gas top-up: USDT to BNB swap requested'
 
     def run_once(self, check=False):

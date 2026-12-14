@@ -67,6 +67,23 @@ necessário para a próxima entrada, faz no máximo uma recarga por hora e revog
 aprovação restante depois. Nunca roda com posição aberta, então não atrasa um
 fechamento. Requer `reserva < limite < alvo`.
 
+### Página diária (`kilo_daily.py` + `report_web/`)
+
+A página em `report_web/` é estática (HTML, CSS e JS, sem dependências externas) e lê
+`summary.json` e `day/AAAA-MM-DD.json`. O `kilo_daily.py` grava esses arquivos; rode-o
+junto com o relatório de texto (por exemplo a cada 30 min):
+
+```bash
+python kilo_daily.py --status "$STATE_DIRECTORY/kilo-status.json" \
+    --state "$STATE_DIRECTORY/kilo-state.json" --archive daily-archive --out report_web
+```
+
+Por dia (horário de São Paulo) ela mostra operações, sinais EMA, top-ups de gas e
+resultado realizado, com navegação entre os dias. Os sinais são recalculados das velas
+fechadas de 15 min com a mesma regra do bot (janela de 500 velas) e guardados no arquivo
+de `--archive`; a primeira execução preenche 7 dias, as seguintes só calculam as velas
+novas. Só os arquivos de hoje e de ontem são regravados.
+
 Para gerar o relatório privado local:
 
 ```bash
