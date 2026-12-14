@@ -82,7 +82,16 @@ Por dia (horário de São Paulo) ela mostra operações, sinais EMA, top-ups de 
 resultado realizado, com navegação entre os dias. Os sinais são recalculados das velas
 fechadas de 15 min com a mesma regra do bot (janela de 500 velas) e guardados no arquivo
 de `--archive`; a primeira execução preenche 7 dias, as seguintes só calculam as velas
-novas. Só os arquivos de hoje e de ontem são regravados.
+novas. Só os arquivos de hoje e de ontem são regravados (todos, uma vez, quando
+`DAY_FORMAT` muda).
+
+Custos ficam visíveis: o P&L não realizado da posição aberta (pelo preço do oráculo, menos
+as taxas de abertura e de fechamento estimadas), a taxa de abertura de cada entrada e o
+custo de rede em BNB (gas mais a taxa de execução da KiloEx), por dia e numa tabela semanal
+com o resultado após rede. O bot grava o custo de cada transação que envia em
+`kilo-state.json` (`costs`); aberturas e top-ups mais antigos são consultados uma vez na
+rede (com o RPC oficial da BNB Chain como alternativa) e guardados em `costs.json` no
+`--archive`. Dias sem esse registro completo aparecem como "custos parciais".
 
 Para gerar o relatório privado local:
 

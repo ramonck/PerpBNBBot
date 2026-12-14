@@ -128,6 +128,52 @@ class DailyDataTests(unittest.TestCase):
         self.assertEqual(json.loads((self.archive / 'signals.json').read_text()), before)
         self.assertIn('offline', self.read('summary.json')['note'])
 
+    def test_network_costs_fees_and_weeks(self):
+        tracked = [dict(time='2026-12-14T14:07:09+00:00', tx='0xo2', step='open', ok=True,
+                        gas=4 * 10**13, value=6 * 10**13),
+                   dict(time='2026-12-14T14:20:00+00:00', tx='0xk1', step='cancel_stop', ok=True,
+                        gas=2 * 10**13, value=0)]
+        status = dict(STATUS, last_open=HISTORY[2])
+        with patch.object(kilo_daily, 'bot_signal', side_effect=fake_signal):
+            kilo_daily.build(status, dict(history=HISTORY, costs=tracked), self.archive, self.out,
+                             candles=candles(1200), now=NOW)
+        summary = self.read('summary.json')
+        days = {d['day']: d for d in summary['days']}
+        today = days['2026-12-14']
+        self.assertAlmostEqual(today['net_bnb'], 0.00012)
+        self.assertEqual(today['txs'], 2)
+        self.assertGreater(today['net_usd'], 0)
+        self.assertAlmostEqual(today['fees'], 0.05)
+        self.assertFalse(today['costs_partial'])
+        self.assertTrue(days['2026-12-13']['costs_partial'])          # before the bot recorded costs
+        self.assertEqual(summary['costs_tracked_from'], '2026-12-14')
+        events = self.read('day/2026-12-14.json')['events']
+        opened = next(e for e in events if e['kind'] == 'open')
+        self.assertAlmostEqual(opened['net_bnb'], 0.0001)
+        self.assertAlmostEqual(opened['fee'], 0.05)
+        cost = next(e for e in events if e['kind'] == 'cost')
+        self.assertEqual((cost['step'], cost['net_bnb']), ('cancel_stop', 0.00002))
+        week = {w['start']: w for w in summary['weeks']}['2026-12-14']       # Monday
+        self.assertEqual(week['days'], 1)
+        self.assertAlmostEqual(week['after_network'], week['pnl'] - week['net_usd'])
+        self.assertEqual({w['start'] for w in summary['weeks']}, {'2026-12-07', '2026-12-14'})
+        now = summary['now']
+        self.assertAlmostEqual(now['open_fee'], 0.05)
+        self.assertAlmostEqual(now['estimate'], now['unrealized'] - 0.1)
+
+    def test_old_transactions_are_looked_up_once_and_cached(self):
+        tx = '0x' + 'ab' * 32
+        rows = [dict(HISTORY[2], tx=tx)]
+        replies = {'eth_getTransactionReceipt': dict(status='0x1', gasUsed=hex(300_000), effectiveGasPrice=hex(10**8)),
+                   'eth_getTransactionByHash': dict(value=hex(5 * 10**13), gasPrice=hex(10**8))}
+        calls = []
+        with patch.object(kilo_daily, 'chain', side_effect=lambda m, *a: calls.append(m) or replies[m]):
+            for _ in range(2):
+                kilo_daily.build(STATUS, dict(history=rows), self.archive, self.out, candles=[], now=NOW)
+        self.assertEqual(len(calls), 2)                                  # second run uses the cache
+        opened = self.read('day/2026-12-14.json')['events'][0]
+        self.assertAlmostEqual(opened['net_bnb'], 0.00008)
+
     def test_bot_signal_is_the_bots_rule(self):
         window = candles(500)
         with patch.object(kilo_daily, 'defer_conflicting_entries', return_value=iter(['a', 'b'])) as defer, \
