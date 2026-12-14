@@ -72,6 +72,7 @@ th.n, td.n { text-align: right; font-variant-numeric: tabular-nums; white-space:
 .warn { color: var(--bad); }
 .days a { color: inherit; text-decoration: none; } .days a:hover { text-decoration: underline; }
 .days tr.sel td { font-weight: 650; background: var(--chip); }
+.scroll { overflow-x: auto; }
 .tip { position: fixed; z-index: 10; pointer-events: none; background: var(--card); color: var(--ink);
   border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, .12); white-space: nowrap; }

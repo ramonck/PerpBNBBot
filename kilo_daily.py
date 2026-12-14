@@ -14,10 +14,12 @@ the bot's EMA signal per closed 15m candle and a status snapshot per run.
 """
 import argparse
 import json
+import re
 import time
+from bisect import bisect_left
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from kilo_signals import Candle, STEP, defer_conflicting_entries, ema_scalping
@@ -26,6 +28,9 @@ ZONE = ZoneInfo('America/Sao_Paulo')
 WINDOW = 500            # the bot computes each signal from exactly 500 closed candles
 BACKFILL_DAYS = 7
 KEEP_DAYS = 120
+FALLBACK_RPC = 'https://bsc-dataseed.bnbchain.org'
+TX = re.compile(r'0x[0-9a-fA-F]{64}')
+DAY_FORMAT = 2         # bump to rewrite every stored day file once after a format change
 KLINES = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit={}'
 
 
@@ -111,16 +116,88 @@ def event(row):
     return when.date(), out
 
 
+def open_fee(row):
+    """USDT the opening took beyond its margin (KiloEx opening fee), or None."""
+    if not row or row.get('cost') is None or not row.get('margin'):
+        return None
+    return row['cost'] / 10**18 - row['margin'] / 10**8
+
+
+def chain(method, *params):
+    """Read-only RPC call; falls back to BNB Chain's own endpoint when the configured one refuses
+    (some public nodes reject receipts of older transactions)."""
+    import bsc_rpc
+    try:
+        return bsc_rpc.rpc(method, *params)
+    except RuntimeError:
+        request = Request(FALLBACK_RPC, json.dumps(dict(jsonrpc='2.0', id=1, method=method,
+                                                         params=params)).encode(),
+                          {'Content-Type': 'application/json'})
+        with urlopen(request, timeout=10) as response:
+            body = json.load(response)
+        if not isinstance(body, dict) or 'result' not in body:
+            raise RuntimeError(f'BNB Chain RPC rejected {method}')
+        return body['result']
+
+
+def wallet_costs(state, history, cache, fetch=True):
+    """BNB this wallet paid per mined transaction: gas plus the keeper execution fee (msg.value).
+
+    The bot records every transaction it settles in state['costs']. Older openings and gas
+    top-ups (sent before that bookkeeping existed) are looked up once on chain and cached.
+    """
+    rows = {}
+    for row in (state or {}).get('costs') or []:
+        if row.get('tx'):
+            rows[row['tx']] = dict(time=row.get('time'), step=row.get('step'), ok=row.get('ok', True),
+                                   gas=row.get('gas') or 0, value=row.get('value') or 0, tracked=True)
+    error = None
+    for row in history:
+        tx = row.get('tx')
+        if row.get('kind') not in ('open', 'gas') or not tx or tx in rows:
+            continue
+        if tx not in cache and fetch and error is None and TX.fullmatch(tx):
+            try:
+                receipt = chain('eth_getTransactionReceipt', tx)
+                sent = chain('eth_getTransactionByHash', tx)
+                if receipt and sent:
+                    ok = receipt.get('status') == '0x1'
+                    cache[tx] = dict(ok=ok, gas=int(receipt['gasUsed'], 16)
+                                     * int(receipt.get('effectiveGasPrice') or sent['gasPrice'], 16),
+                                     value=int(sent['value'], 16) if ok else 0)
+            except Exception as failure:   # costs are informative; never fail the report
+                error = f'Custos de rede antigos não consultados: {failure}'
+        if tx in cache:
+            rows[tx] = dict(cache[tx], time=row.get('time'),
+                            step='open' if row['kind'] == 'open' else 'gas_swap', tracked=False)
+    return rows, error
+
+
+def price_at(closes, times, ms):
+    """BNB/USD close of the 15-min candle containing ms (or the nearest archived one)."""
+    if not times:
+        return None
+    i = min(bisect_left(times, ms), len(times) - 1)
+    return closes[times[i]]
+
+
 def current(status):
     if not status:
         return None
     pos, price = status.get('position'), status.get('price')
-    unreal = None
+    unreal = estimate = fee = None
     if pos and price:
         notional = pos['margin'] * pos['leverage'] / 10**16
         unreal = notional * (price / pos['price'] - 1) * (1 if pos['long'] else -1)
+        last = status.get('last_open') or {}
+        if last.get('price') == pos['price'] and last.get('long') == pos['long']:
+            fee = open_fee(last)
+        # Comparable to a realized close: the opening fee is already paid and closing costs
+        # about the same again (funding is not included).
+        estimate = unreal - 2 * fee if fee is not None else None
     stop = status.get('native_stop')
     return dict(updated=status.get('updated'), phase=status.get('phase'), error=status.get('error'),
+                open_fee=fee, estimate=estimate,
                 trend=status.get('trend'), price=price and price / 10**8,
                 usdt=status['usdt'] / 10**18 if status.get('usdt') is not None else None,
                 margin=(status.get('margin') or 0) / 10**8, leverage=(status.get('leverage') or 0) / 10**8,
@@ -150,20 +227,56 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
     save_json(archive_dir / 'signals.json', signals)
 
     history = (state or {}).get('history') or (status or {}).get('history') or []
-    by_day = {}
+    cache = load_json(archive_dir / 'costs.json', {})
+    costs, cost_note = wallet_costs(state, history, cache, fetch)
+    save_json(archive_dir / 'costs.json', cache)
+    note = '; '.join(n for n in (note, cost_note) if n) or None
+    times = sorted(map(int, signals))
+    closes_at = {t: signals[str(t)]['close'] for t in times}
+    fallback = (status or {}).get('price')
+    fallback = fallback / 10**8 if fallback else None
+
+    def network(tx, when):
+        """(BNB, USD) the wallet paid for tx, or (None, None) when unknown."""
+        row = costs.get(tx)
+        if not row:
+            return None, None
+        bnb = (row['gas'] + row['value']) / 10**18
+        price = price_at(closes_at, times, int(when.timestamp() * 1000)) or fallback
+        return bnb, bnb * price if price else None
+
+    by_day, matched = {}, set()
     for row in history:
         item = event(row)
-        if item:
-            by_day.setdefault(item[0], []).append(item[1])
+        if not item:
+            continue
+        day, out = item
+        if out['kind'] in ('open', 'gas') and out['tx'] in costs:
+            out['net_bnb'], out['net_usd'] = network(out['tx'], local(row['time']))
+            matched.add(out['tx'])
+        if out['kind'] == 'open':
+            out['fee'] = open_fee(row)
+        by_day.setdefault(day, []).append(out)
+    for tx, row in costs.items():
+        when = local(row.get('time'))
+        if tx in matched or when is None:
+            continue
+        bnb, usd = network(tx, when)
+        by_day.setdefault(when.date(), []).append(dict(kind='cost', t=when.isoformat(timespec='seconds'),
+                                                      tx=tx, step=row.get('step'), ok=row.get('ok', True),
+                                                      net_bnb=bnb, net_usd=usd))
+    tracked = [local(r['time']) for r in costs.values() if r.get('tracked') and local(r.get('time'))]
+    tracked_from = min(tracked).date() if tracked else None
+
     candles_by_day = {}
-    for t in sorted(signals, key=int):
-        s = signals[t]
-        candles_by_day.setdefault(day_of_ms(int(t)), []).append(dict(t=int(t), **s))
+    for t in times:
+        candles_by_day.setdefault(day_of_ms(t), []).append(dict(t=t, **signals[str(t)]))
 
     today = now.astimezone(ZONE).date()
     first = min(list(by_day) + list(candles_by_day) + [today])
     days = [first + timedelta(days=n) for n in range((today - first).days + 1)]
-    summary, total, last_side = [], 0.0, None
+    rewrite = load_json(archive_dir / 'format.json', {}).get('day') != DAY_FORMAT
+    summary, weeks, total = [], {}, 0.0
     for day in days:
         events = sorted(by_day.get(day, []), key=lambda e: e['t'])
         bars = candles_by_day.get(day, [])
@@ -171,21 +284,39 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
         pnl = sum(e['pnl'] for e in closes if e['verified'])
         total += pnl
         gas = [e for e in events if e['kind'] == 'gas']
-        if bars:
-            last_side = bars[-1]['side']
-        summary.append(dict(day=day.isoformat(), pnl=round(pnl, 8), cumulative=round(total, 8),
-                            closes=sum(e['verified'] for e in closes),
-                            unverified=sum(not e['verified'] for e in closes),
-                            opens=sum(e['kind'] == 'open' for e in events),
-                            gas=len(gas), gas_usdt=round(sum(e['usdt'] or 0 for e in gas), 8),
-                            flips=sum(bool(b['action']) for b in bars),
-                            end_side=bars[-1]['side'] if bars else None, has_signals=bool(bars)))
+        paid = [e for e in events if e.get('net_bnb') is not None]
+        row = dict(day=day.isoformat(), pnl=round(pnl, 8), cumulative=round(total, 8),
+                   closes=sum(e['verified'] for e in closes),
+                   unverified=sum(not e['verified'] for e in closes),
+                   opens=sum(e['kind'] == 'open' for e in events),
+                   gas=len(gas), gas_usdt=round(sum(e['usdt'] or 0 for e in gas), 8),
+                   fees=round(sum(e.get('fee') or 0 for e in events if e['kind'] == 'open'), 8),
+                   net_bnb=round(sum(e['net_bnb'] for e in paid), 10),
+                   net_usd=round(sum(e['net_usd'] or 0 for e in paid), 8), txs=len(paid),
+                   costs_partial=tracked_from is None or day < tracked_from,
+                   flips=sum(bool(b['action']) for b in bars),
+                   end_side=bars[-1]['side'] if bars else None, has_signals=bool(bars))
+        summary.append(row)
+        week = weeks.setdefault(day - timedelta(days=day.weekday()), dict(
+            start=(day - timedelta(days=day.weekday())).isoformat(), days=0, pnl=0.0, fees=0.0,
+            net_bnb=0.0, net_usd=0.0, txs=0, gas=0, gas_usdt=0.0, opens=0, costs_partial=False))
+        week['days'] += 1
+        week['costs_partial'] |= row['costs_partial']
+        for key in ('pnl', 'fees', 'net_bnb', 'net_usd', 'txs', 'gas', 'gas_usdt', 'opens'):
+            week[key] += row[key]
         path = out_dir / 'day' / f'{day.isoformat()}.json'
-        if day >= today - timedelta(days=1) or not path.exists():
+        if rewrite or day >= today - timedelta(days=1) or not path.exists():
             save_json(path, dict(day=day.isoformat(), candles=bars, events=events))
+    for week in weeks.values():
+        week['after_network'] = week['pnl'] - week['net_usd']
+        for key, value in week.items():
+            if isinstance(value, float):
+                week[key] = round(value, 10)
+    save_json(archive_dir / 'format.json', dict(day=DAY_FORMAT))
     save_json(out_dir / 'summary.json', dict(
         generated=now.astimezone(ZONE).isoformat(timespec='seconds'), today=today.isoformat(),
-        note=note, now=current(status), days=summary))
+        note=note, now=current(status), costs_tracked_from=tracked_from and tracked_from.isoformat(),
+        days=summary, weeks=[weeks[k] for k in sorted(weeks)]))
     return summary
 
 
