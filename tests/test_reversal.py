@@ -363,6 +363,31 @@ class SubmitReserveTests(unittest.TestCase):
             self.submit('approve', 3 * 10**15)
 
 
+class CostBookkeepingTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = Bot.__new__(Bot)
+        self.bot.state = {}
+
+    def test_mined_transaction_records_gas_and_execution_fee_once(self):
+        order = dict(step='open', hash='0xa', value=3 * 10**14)
+        receipt = dict(status='0x1', gasUsed=hex(500_000), effectiveGasPrice=hex(10**8))
+        self.bot.log_cost(order, receipt)
+        self.bot.log_cost(order, receipt)
+        [row] = self.bot.state['costs']
+        self.assertEqual((row['tx'], row['step'], row['ok'], row['gas'], row['value']),
+                         ('0xa', 'open', True, 5 * 10**13, 3 * 10**14))
+
+    def test_reverted_transaction_pays_gas_but_gets_value_back(self):
+        self.bot.log_cost(dict(step='close', hash='0xb', value=10**14),
+                          dict(status='0x0', gasUsed=hex(21_000), effectiveGasPrice=hex(10**8)))
+        row = self.bot.state['costs'][0]
+        self.assertEqual((row['ok'], row['gas'], row['value']), (False, 21_000 * 10**8, 0))
+
+    def test_malformed_receipt_never_raises(self):
+        self.bot.log_cost(dict(step='open', hash='0xc'), dict(status='0x1'))
+        self.assertEqual(self.bot.state['costs'], [])
+
+
 class DeferralWindowTests(unittest.TestCase):
     def test_entry_stays_blocked_until_eligible(self):
         points = [Signal(t * STEP, 0, 0, 0, 0, 1 if t else 0, 1 if t else -1, 'AL' if t == 1 else '')

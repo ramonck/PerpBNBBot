@@ -43,17 +43,34 @@
     <div class="chart-wrap" id="bars"></div>
   </div>
   <div class="card days">
+    <h3>Custos por semana <span class="hint">(segunda a domingo)</span></h3>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Semana</th><th class="n">Resultado realizado (USDT)</th><th class="n">Taxas de abertura (USDT)</th>
+        <th class="n">Gas + execução</th><th class="n">Custo de rede (USD)</th><th class="n">Top-ups</th>
+        <th class="n">Resultado após rede</th></tr></thead>
+      <tbody id="weeks"></tbody>
+    </table>
+    </div>
+  </div>
+  <div class="card days">
     <h3>Histórico</h3>
+    <div class="scroll">
     <table>
       <thead><tr><th>Dia</th><th class="n">Resultado (USDT)</th><th class="n">Acumulado</th>
-        <th class="n">Fechamentos</th><th class="n">Top-ups</th><th class="n">Sinais</th><th>EMA no fim</th></tr></thead>
+        <th class="n">Fechamentos</th><th class="n">Rede (USD)</th><th class="n">Top-ups</th><th class="n">Sinais</th><th>EMA no fim</th></tr></thead>
       <tbody id="history"></tbody>
     </table>
+    </div>
   </div>
-  <p class="notes">Resultados realizados antes do gas pago em BNB; só contam fechamentos com pagamento único
-    verificado na carteira. O resultado não realizado da posição aberta é estimado pelo preço do oráculo, antes de
-    taxas e funding. Os sinais EMA são recalculados das velas fechadas de 15 min da Aster com a mesma regra do bot
-    (janela de 500 velas). Os dados são atualizados a cada 30 minutos.</p>
+  <p class="notes">O resultado realizado é o USDT devolvido menos o USDT pago na abertura, então já desconta as
+    taxas de abertura e fechamento e o funding da KiloEx. Só contam fechamentos com pagamento único verificado na
+    carteira. O custo de rede é o BNB que a carteira pagou em cada transação (gas mais a taxa de execução da
+    KiloEx), convertido pelo preço do BNB na hora, e não está no resultado realizado: por isso a coluna
+    “resultado após rede”. Top-ups trocam USDT por BNB; não são custo, o custo aparece quando o BNB é gasto. O P&L
+    não realizado é estimado pelo preço do oráculo menos as taxas de abertura e de fechamento (igual à de
+    abertura), sem funding. Os sinais EMA são recalculados das velas fechadas de 15 min da Aster com a mesma regra
+    do bot (janela de 500 velas). Os dados são atualizados a cada 30 minutos.</p>
 </main>
 <div class="tip" id="tip" hidden></div>
 </body>
