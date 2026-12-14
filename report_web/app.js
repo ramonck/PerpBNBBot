@@ -12,7 +12,17 @@ const ACTIONS = {
   'FL / AS': 'fechar LONG e abrir SHORT', 'FS': 'fechar SHORT (entrada LONG adiada)',
   'FL': 'fechar LONG (entrada SHORT adiada)',
 };
+const STEPS = {
+  'open': 'Ordem de abertura', 'close': 'Ordem de fechamento enviada', 'cancel_stop': 'Cancelamento do stop nativo',
+  'gas_approve': 'Aprovação de USDT para o top-up', 'gas_swap': 'Top-up de gas', 'revoke_gas_allowance': 'Revogação da aprovação',
+  'approve': 'Aprovação de USDT', 'swap': 'Troca BNB → USDT',
+};
 const TZ = 'America/Sao_Paulo';
+// " · rede 0,00012 BNB (≈ 0,05 USD)" for an event whose on-chain cost is known.
+function network(e) {
+  if (e.net_bnb === null || e.net_bnb === undefined) return '';
+  return ` · rede ${num(e.net_bnb, 5)} BNB` + (e.net_usd ? ` (≈ ${num(e.net_usd)} USD)` : '');
+}
 const $ = (id) => document.getElementById(id);
 let summary = null;
 
@@ -83,22 +93,36 @@ function renderTiles(row, isToday) {
   const box = $('tiles');
   box.replaceChildren();
   const now = summary.now;
+  const p = isToday && now ? now.position : null;
   if (isToday && now) {
-    const p = now.position;
     if (p) {
       box.append(tile('Posição aberta agora', p.long ? 'LONG' : 'SHORT', `${num(p.margin)} USDT · ${p.leverage}x`,
-        [`entrada ${num(p.entry)} · agora ${num(now.price)} · `,
-          el('span', { class: tone(now.unrealized) }, `${num(now.unrealized, 2, true)} USDT`), ' não realizado'],
+        `entrada ${num(p.entry)} · agora ${num(now.price)}` + (now.stop ? ` · stop ${num(now.stop)}` : ''),
         p.long ? 'long-t' : 'short-t'));
+      const shown = now.estimate ?? now.unrealized;
+      const detail = [`pelo preço: ${num(now.unrealized, 2, true)} USDT (${num(100 * now.unrealized / p.margin, 1, true)}% da margem)`];
+      if (now.estimate !== null && now.estimate !== undefined) {
+        detail.push(el('br'), `menos taxas de abertura e fechamento: −${num(2 * now.open_fee)} USDT`);
+      }
+      box.append(tile('P&L não realizado (estimado)', num(shown, 2, true), 'USDT', detail, tone(shown)));
     } else {
       box.append(tile('Posição aberta agora', 'Nenhuma', '', 'carteira sem posição BNB na KiloEx'));
     }
   }
   const closes = `${row.closes} fechamento(s) verificado(s)` + (row.unverified ? ` · ${row.unverified} não verificado(s)` : '');
+  const open = p ? (now.estimate ?? now.unrealized) : null;
+  const costDetail = [`${num(row.net_bnb, 5)} BNB em ${row.txs} transação(ões)`];
+  if (row.fees) costDetail.push(el('br'), `taxas de abertura: ${num(row.fees)} USDT (já no resultado)`);
+  if (row.gas) costDetail.push(el('br'), `${row.gas} top-up(s): ${num(row.gas_usdt)} USDT → BNB`);
+  if (row.costs_partial) costDetail.push(el('br'), 'parcial: antes do registro completo de custos');
   box.append(
     tile('Resultado realizado no dia', num(row.pnl, 2, true), 'USDT', closes, tone(row.pnl)),
-    tile('Acumulado até este dia', num(row.cumulative, 2, true), 'USDT', 'soma dos fechamentos verificados', tone(row.cumulative)),
-    tile('Top-ups de gas', String(row.gas), '', row.gas ? `${num(row.gas_usdt)} USDT trocados por BNB` : 'nenhuma recarga'),
+    tile('Acumulado até este dia', num(row.cumulative, 2, true), 'USDT',
+      open === null ? 'soma dos fechamentos verificados'
+        : ['soma dos fechamentos verificados', el('br'), 'com a posição aberta: ',
+          el('span', { class: tone(row.cumulative + open) }, `${num(row.cumulative + open, 2, true)} USDT`)],
+      tone(row.cumulative)),
+    tile('Custo de rede no dia', row.net_usd ? `−${num(row.net_usd)}` : num(0), 'USD', costDetail),
     tile('Sinais EMA', String(row.flips), '',
       row.has_signals ? `lado no fim do dia: ${SIDE[row.end_side] || '—'}` : 'sem sinais arquivados'));
 }
@@ -110,7 +134,6 @@ function renderNow(isToday) {
   if (card.hidden) return;
   const parts = [el('b', {}, now.phase || ''), `Saldo USDT: ${num(now.usdt)}`, `EMA agora: ${SIDE[now.trend] || '—'}`,
     `Configuração: ${num(now.margin)} USDT · ${now.leverage}x`];
-  if (now.stop) parts.push(`Stop nativo: ${num(now.stop)}`);
   if (now.error) parts.push(el('span', { class: 'neg' }, `Atenção: ${now.error}`));
   if (now.updated) parts.push(`Atualizado pelo bot às ${hm(new Date(now.updated))}`);
   const body = $('now-body');
@@ -220,7 +243,8 @@ function renderTimeline(data) {
     const t = Date.parse(e.t);
     if (e.kind === 'open') {
       rows.push([t, [el('span', { class: `chip ${e.long ? 'long' : 'short'}` }, e.long ? 'LONG' : 'SHORT'), el('span', { class: 'chip' }, 'Abertura')],
-        [`Margem ${num(e.margin)} USDT · ${e.leverage}x · entrada ${num(e.price)}`, txLink(e.tx)], null]);
+        [`Margem ${num(e.margin)} USDT · ${e.leverage}x · entrada ${num(e.price)}`
+          + (e.fee !== null && e.fee !== undefined ? ` · taxa ${num(e.fee)} USDT` : '') + network(e), txLink(e.tx)], null]);
     } else if (e.kind === 'close') {
       let text = e.reason || 'Fechamento';
       if (e.price) text += ` · saída ${num(e.price)}`;
@@ -229,7 +253,10 @@ function renderTimeline(data) {
         e.verified ? el('span', { class: tone(e.pnl) }, num(e.pnl, 2, true)) : '—']);
     } else if (e.kind === 'gas') {
       rows.push([t, [el('span', { class: 'chip' }, 'Top-up de gas')],
-        [e.bnb ? `+${num(e.bnb, 4)} BNB por ${num(e.usdt)} USDT` : 'Troca USDT → BNB', txLink(e.tx)], null]);
+        [(e.bnb ? `+${num(e.bnb, 4)} BNB por ${num(e.usdt)} USDT` : 'Troca USDT → BNB') + network(e), txLink(e.tx)], null]);
+    } else if (e.kind === 'cost') {
+      rows.push([t, [el('span', { class: 'chip' }, 'Rede')],
+        [(STEPS[e.step] || e.step || 'Transação') + (e.ok === false ? ' (revertida)' : '') + network(e), txLink(e.tx)], null]);
     }
   }
   if (!rows.length) {
@@ -283,6 +310,29 @@ function renderBars(day) {
   wrap.append(root);
 }
 
+function renderWeeks(day) {
+  const body = $('weeks');
+  body.replaceChildren();
+  const [y, m, d] = day.split('-').map(Number);
+  const sel = new Date(Date.UTC(y, m - 1, d));
+  sel.setUTCDate(sel.getUTCDate() - ((sel.getUTCDay() + 6) % 7));
+  const selStart = sel.toISOString().slice(0, 10);
+  for (const w of [...(summary.weeks || [])].reverse()) {
+    const [ys, ms, ds] = w.start.split('-').map(Number);
+    const end = new Date(Date.UTC(ys, ms - 1, ds + 6)).toISOString().slice(0, 10);
+    const label = `${short(w.start)} a ${short(end)}` + (w.start === summary.weeks.at(-1).start ? ' (em andamento)' : '');
+    body.append(el('tr', { class: w.start === selStart ? 'sel' : '' },
+      el('td', {}, el('a', { href: `#${w.start < summary.days[0].day ? summary.days[0].day : w.start}` }, label),
+        w.costs_partial ? el('span', { class: 'hint' }, ' · custos parciais') : null),
+      el('td', { class: `n ${tone(w.pnl)}` }, num(w.pnl, 2, true)),
+      el('td', { class: 'n' }, num(w.fees)),
+      el('td', { class: 'n' }, `${num(w.net_bnb, 5)} BNB`, el('br'), el('span', { class: 'hint' }, `${w.txs} tx`)),
+      el('td', { class: 'n' }, w.net_usd ? `−${num(w.net_usd)}` : num(0)),
+      el('td', { class: 'n' }, w.gas ? `${w.gas} · ${num(w.gas_usdt)} USDT` : '—'),
+      el('td', { class: `n ${tone(w.after_network)}` }, el('b', {}, num(w.after_network, 2, true)))));
+  }
+}
+
 function renderHistory(day) {
   const body = $('history');
   body.replaceChildren();
@@ -292,6 +342,7 @@ function renderHistory(day) {
       el('td', { class: `n ${tone(d.pnl)}` }, num(d.pnl, 2, true)),
       el('td', { class: `n ${tone(d.cumulative)}` }, num(d.cumulative, 2, true)),
       el('td', { class: 'n' }, String(d.closes + d.unverified)),
+      el('td', { class: 'n' }, d.net_usd ? `−${num(d.net_usd)}` : num(0)),
       el('td', { class: 'n' }, String(d.gas)),
       el('td', { class: 'n' }, String(d.flips)),
       el('td', {}, d.has_signals ? (SIDE[d.end_side] || '—') : '—')));
@@ -318,6 +369,7 @@ async function show() {
   renderTiles(summary.days[i], isToday);
   renderNow(isToday);
   renderBars(day);
+  renderWeeks(day);
   renderHistory(day);
   let data = { candles: [], events: [] };
   try { data = await getJSON(`day/${day}.json`); } catch (error) { $('note').hidden = false; $('note').textContent = `⚠ ${error.message}`; }

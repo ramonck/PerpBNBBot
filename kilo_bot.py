@@ -183,6 +183,21 @@ class Bot:
         if not any(row['kind'] == kind and row['tx'] == entry['tx'] for row in history):
             history.append(dict(entry, kind=kind))
 
+    def log_cost(self, order, receipt):
+        """Bookkeeping only: BNB this wallet paid for one mined transaction (never blocks trading)."""
+        try:
+            costs = self.state.setdefault('costs', [])
+            if any(row['tx'] == order['hash'] for row in costs):
+                return
+            ok = int(receipt['status'],16) == 1
+            gas = int(receipt['gasUsed'],16) * int(receipt.get('effectiveGasPrice') or '0x0',16)
+            # msg.value is the KiloEx keeper execution fee; a reverted call refunds it.
+            value = order.get('value') if ok else 0
+            costs.append(dict(time=now(), tx=order['hash'], step=order['step'], ok=ok,
+                              gas=gas, value=value))
+        except Exception as error:
+            print(f'{now()} cost bookkeeping skipped: {error}', flush=True)
+
     def status(self, phase, error=None):
         order = self.state.get('order', {})
         save(self.status_path, dict(updated=now(), phase=phase, error=error, bot='perpbnbbot',
@@ -210,7 +225,7 @@ class Bot:
         signed = self.signer.sign_transaction(dict(to=to_checksum_address(item['to']),
             data=item['data'], value=value, chainId=56, nonce=nonce, gas=gas, gasPrice=gas_price))
         h = '0x'+bytes(signed.hash).hex()
-        self.state['order'] = dict(step=step, hash=h, nonce=nonce, **metadata)
+        self.state['order'] = dict(step=step, hash=h, nonce=nonce, value=value, **metadata)
         self.persist()
         print(f'{now()} {step} submitted {h}', flush=True)
         got = rpc('eth_sendRawTransaction','0x'+bytes(signed.raw_transaction).hex())
@@ -290,6 +305,7 @@ class Bot:
         receipt = rpc('eth_getTransactionReceipt', order['hash'])
         if not receipt:
             return True
+        self.log_cost(order, receipt)
         if int(receipt['status'],16) != 1:
             self.state['blocked'] = f'{step} reverted: {order["hash"]}'
         elif step == 'swap':
