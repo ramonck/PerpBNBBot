@@ -133,6 +133,11 @@ class Bot:
         validate_wallet()
         self.auto_fund_bnb = args.auto_fund_bnb
         self.margin = int(args.margin_usdt * SIZE)
+        # Optional dynamic sizing: each new entry uses this share of the free USDT,
+        # never less than --margin-usdt.
+        self.margin_bps = int(args.margin_pct * 100)
+        if not 0 <= self.margin_bps <= 9000:
+            raise RuntimeError('Invalid --margin-pct: use 0 (off) to 90')
         self.margin_ok = self.margin >= DOCUMENTED_MIN_MARGIN or args.allow_below_documented_min_margin
         self.leverage = int(args.leverage * SIZE)
         self.stop_bps = args.stop_bps
@@ -165,6 +170,14 @@ class Bot:
             self.signer = Account.from_key(key)
             if self.signer.address.lower() != W:
                 raise RuntimeError('Unexpected wallet')
+
+    def entry_margin(self):
+        """Margin for the next entry: the configured minimum, or the dynamic share when larger."""
+        if not self.margin_bps or self.balance is None:
+            return self.margin
+        cent = SIZE // 100
+        share = self.balance * self.margin_bps // 10000 // (WEI // SIZE) // cent * cent
+        return max(self.margin, share)
 
     def margin_note(self):
         if self.margin >= DOCUMENTED_MIN_MARGIN:
@@ -201,7 +214,9 @@ class Bot:
     def status(self, phase, error=None):
         order = self.state.get('order', {})
         save(self.status_path, dict(updated=now(), phase=phase, error=error, bot='perpbnbbot',
-             margin=self.margin, leverage=self.leverage, margin_note=self.margin_note(), price=self.price,
+             margin=self.margin, margin_pct=self.margin_bps / 100 or None,
+             next_margin=self.entry_margin() if not self.pos else None,
+             leverage=self.leverage, margin_note=self.margin_note(), price=self.price,
              stop_bps=self.stop_bps, position=self.pos, usdt=self.balance,
              trend=None if self.point is None else self.point.side,
              ema_flip=ema_flip(self.pos, self.point, int(time.time()*1000)//STEP*STEP),
@@ -336,7 +351,7 @@ class Bot:
             self.balance = usdt()
             if step == 'open':
                 if (not self.pos or self.pos['long'] != order['long']
-                        or self.pos['margin'] != self.margin or self.pos['leverage'] != self.leverage):
+                        or self.pos['margin'] != order.get('margin', self.margin) or self.pos['leverage'] != self.leverage):
                     self.state['blocked'] = 'Keeper did not confirm expected opening fill'
                 else:
                     self.state['last_open'] = dict(self.pos, time=now(), tx=order['hash'], cost=order['balance']-self.balance)
@@ -370,10 +385,12 @@ class Bot:
             ef, stop_fee = stop_fees()
             trigger = self.price*(10000-self.stop_bps if is_long else 10000+self.stop_bps)//10000
             types = ['uint256','uint256','uint256','bool','uint256','uint256','bytes32','uint256','uint256','bytes']
-            values = [PRODUCT,self.margin,self.leverage,is_long,
+            margin = self.entry_margin()
+            values = [PRODUCT,margin,self.leverage,is_long,
                       self.price*(1005 if is_long else 995)//1000,ef,bytes(32),trigger,0,bytes(1)]
             method, direction = 'createIncreasePositionWithCloseTriggerOrdersV3', 'increase'
             destination, value = TRIGGER, ef+stop_fee
+            extra = dict(margin=margin)
         else:
             types = ['uint256','uint256','bool','uint256','uint256','bytes']
             values = [PRODUCT,self.pos['margin'],is_long,
@@ -381,9 +398,10 @@ class Bot:
             method, direction = 'createDecreasePositionV3', 'decrease'
             destination, value = K, ef
             trigger = None
+            extra = {}
         index = request_index(direction)+1
         self.submit(step, tx(destination,method+'('+','.join(types)+')',types,values,value),
-                    index=index, reason=reason, long=is_long, balance=self.balance, trigger=trigger)
+                    index=index, reason=reason, long=is_long, balance=self.balance, trigger=trigger, **extra)
         return True
 
     def fund(self, required):
@@ -502,7 +520,7 @@ class Bot:
             self.point = signal()
         side = self.point.side
         if check:
-            print(json.dumps(dict(position=self.pos, margin=self.margin, leverage=self.leverage,
+            print(json.dumps(dict(position=self.pos, margin=self.margin, next_margin=self.entry_margin(), leverage=self.leverage,
                 usdt=self.balance, bnb=bnb(), price=self.price, signal=side, margin_note=self.margin_note(),
                 execution_fee=fee(), native_stop_fees=stop_fees(), stop_breached=stopped)))
             return
@@ -560,7 +578,7 @@ class Bot:
         if entry_blocked():
             self.status('Entry blocked: KiloEx position or order exists')
             return
-        required = funded_amount(self.margin, self.leverage, product()[4])
+        required = funded_amount(self.entry_margin(), self.leverage, product()[4])
         if self.balance < required:
             if not self.auto_fund_bnb or self.state.get('entered') or self.state.get('startup_funded'):
                 self.status('Flat, insufficient USDT for configured margin and fee')
@@ -617,6 +635,8 @@ def ema_flip(pos, point, cutoff):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--margin-usdt', type=D, default=D('10'))
+    parser.add_argument('--margin-pct', type=D, default=D('0'),
+                        help='Size each new entry at this %% of free USDT (0 = off); --margin-usdt is the minimum')
     parser.add_argument('--leverage', type=D, default=D('10'))
     parser.add_argument('--stop-bps', type=int, default=100)
     parser.add_argument('--reserve-bnb', type=D, default=D('0.005'))
