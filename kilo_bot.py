@@ -20,6 +20,9 @@ PRODUCT_TYPES = ['uint256', 'address', 'uint256', 'uint256', 'uint256', 'bool'] 
 # KiloEx docs: "minimum open margin should be no less than $20" (varies by leverage).
 # No on-chain getter for it is known, so a smaller margin is never assumed to work.
 DOCUMENTED_MIN_MARGIN = 20 * SIZE
+# Auto gas: at most one USDT->BNB top-up per hour, and never above 0.05 BNB target.
+GAS_COOLDOWN = 3600
+GAS_STEPS = ('gas_approve', 'gas_swap', 'revoke_gas_allowance')
 DEPOSIT_TOPICS = ['0x'+keccak(text='Transfer(address,address,uint256)').hex(),
                   None, '0x'+W[2:].zfill(64)]
 
@@ -134,6 +137,11 @@ class Bot:
         self.leverage = int(args.leverage * SIZE)
         self.stop_bps = args.stop_bps
         self.reserve = int(args.reserve_bnb * WEI)
+        self.auto_gas = args.auto_gas
+        self.gas_threshold = int(args.gas_threshold_bnb * WEI)
+        self.gas_target = int(args.gas_target_bnb * WEI)
+        if self.auto_gas and not self.reserve < self.gas_threshold < self.gas_target <= WEI // 20:
+            raise RuntimeError('Invalid gas top-up configuration: need reserve < threshold < target <= 0.05 BNB')
         self.base = Path(os.environ['STATE_DIRECTORY'])
         self.path = self.base / 'kilo-state.json'
         self.status_path = self.base / 'kilo-status.json'
@@ -184,6 +192,7 @@ class Bot:
              ema_flip=ema_flip(self.pos, self.point, int(time.time()*1000)//STEP*STEP),
              position_observed=self.position_observed, history=self.state.get('history', [])[-10:],
              pending={k:order[k] for k in ('step','hash','index','reason') if k in order},
+             gas_topup=self.state.get('gas'), gas_last=self.state.get('gas_last'),
              native_stop=self.state.get('stop'), reversal=self.state.get('reversal'), last_open=self.state.get('last_open'), last_close=self.state.get('last_close')))
 
     def submit(self, step, item, **metadata):
@@ -191,7 +200,9 @@ class Bot:
         gas, gas_price = estimate(item, 1_000_000 if step == "open" else 650_000)
         value = int(item['value'],16)
         balance = bnb()
-        if balance < value + gas * gas_price + (self.reserve if step != 'close' else 0):
+        # Closing and gas top-ups (only sent while flat) may dip into the closing reserve.
+        exempt = step == 'close' or step in GAS_STEPS
+        if balance < value + gas * gas_price + (0 if exempt else self.reserve):
             raise RuntimeError('Insufficient BNB for transaction and closing reserve')
         nonce = int(rpc('eth_getTransactionCount',W,'latest'),16)
         if nonce != int(rpc('eth_getTransactionCount',W,'pending'),16):
@@ -286,6 +297,10 @@ class Bot:
                 self.state['blocked'] = 'USDT swap balance differs from exact output'
             else:
                 self.state['startup_funded'] = True
+        elif step == 'gas_swap':
+            self.state.pop('gas', None)
+            self.state['gas_last'] = time.time()
+            print(f'{now()} BNB gas top-up settled {order["hash"]}', flush=True)
         elif step == 'cancel_stop':
             if stop_order(order['index'])[0]:
                 raise RuntimeError('Native stop cancellation is not confirmed')
@@ -366,6 +381,49 @@ class Bot:
                     ['uint256','address[]','address','uint256'],[out,[B,U],W,deadline],value),
                     target=target)
 
+    def top_up_gas(self):
+        """While flat, swap USDT for BNB when BNB is below the threshold.
+
+        Returns a status phase when a top-up step was sent or is waiting, else None.
+        """
+        gas = self.state.get('gas')
+        balance = bnb()
+        if balance >= self.gas_threshold:
+            if gas:
+                self.state.pop('gas')
+                self.persist()
+            return None
+        if not gas:
+            if time.time() - self.state.get('gas_last', 0) < GAS_COOLDOWN:
+                return None
+            out = self.gas_target - balance
+            amounts, = read(P,'getAmountsIn(uint256,address[])',['uint256[]'],
+                            ['uint256','address[]'],[out,[U,B]])
+            max_in = (amounts[0]*1005+999)//1000
+            if max_in * 100 > out * self.price // SIZE * 103:
+                raise RuntimeError('USDT/BNB swap estimate exceeds oracle value by more than 3%')
+            required = funded_amount(self.margin, self.leverage, product()[4])
+            if self.balance - max_in < required:
+                print(f'{now()} Low BNB, but USDT cannot cover a gas top-up and the next entry', flush=True)
+                return None
+            gas = self.state['gas'] = dict(out=out, max_in=max_in, requested=now())
+            self.persist()
+        allowance = read(U,'allowance(address,address)',['uint256'],['address','address'],[W,P])[0]
+        if allowance < gas['max_in']:
+            self.submit('gas_approve',tx(U,'approve(address,uint256)',['address','uint256'],[P,gas['max_in']]))
+            return 'BNB gas top-up: USDT approval requested'
+        amounts, = read(P,'getAmountsIn(uint256,address[])',['uint256[]'],
+                        ['uint256','address[]'],[gas['out'],[U,B]])
+        if amounts[0] > gas['max_in']:
+            self.state.pop('gas')
+            self.persist()
+            return 'BNB gas top-up: price moved, re-quoting'
+        deadline = int(rpc('eth_getBlockByNumber','latest',False)['timestamp'],16)+90
+        self.submit('gas_swap',tx(P,'swapTokensForExactETH(uint256,uint256,address[],address,uint256)',
+                    ['uint256','uint256','address[]','address','uint256'],
+                    [gas['out'],gas['max_in'],[U,B],W,deadline]))
+        return 'BNB gas top-up: USDT to BNB swap requested'
+
     def run_once(self, check=False):
         self.position_observed = False
         found = position()
@@ -402,6 +460,12 @@ class Bot:
             self.submit('revoke_trigger_allowance',tx(U,'approve(address,uint256)',
                         ['address','uint256'],[TRIGGER,0]))
             self.status('Removing unused USDT allowance')
+            return
+        if not check and not self.state.get('gas') and read(U,'allowance(address,address)',['uint256'],
+                              ['address','address'],[W,P])[0]:
+            self.submit('revoke_gas_allowance',tx(U,'approve(address,uint256)',
+                        ['address','uint256'],[P,0]))
+            self.status('Removing leftover gas top-up USDT allowance')
             return
         self.price = mark()
         stopped = False
@@ -453,6 +517,11 @@ class Bot:
             raise RuntimeError('Position disappeared outside a tracked close')
         if self.state.get('last_open', {}).get('time','') > self.state.get('last_close', {}).get('time',''):
             raise RuntimeError('Position disappeared outside a tracked close')
+        if self.auto_gas:
+            phase = self.top_up_gas()
+            if phase:
+                self.status(phase)
+                return
         if not self.margin_ok:
             self.status('Flat, new entries paused: margin below KiloEx documented minimum')
             return
@@ -539,6 +608,10 @@ def main():
     parser.add_argument('--allow-below-documented-min-margin', action='store_true',
                         help='Open new positions with margin under the KiloEx documented 20 USDT minimum')
     parser.add_argument('--auto-fund-bnb', action='store_true', help='Allow a one-time BNB-to-USDT swap')
+    parser.add_argument('--auto-gas', action='store_true',
+                        help='While flat, swap USDT for BNB when BNB falls below --gas-threshold-bnb')
+    parser.add_argument('--gas-threshold-bnb', type=D, default=D('0.007'))
+    parser.add_argument('--gas-target-bnb', type=D, default=D('0.015'))
     args = parser.parse_args()
     args.check = args.check or args.history_check
     bot = Bot(args)
