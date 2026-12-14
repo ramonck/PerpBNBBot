@@ -133,7 +133,10 @@ function renderNow(isToday) {
   card.hidden = !(isToday && now);
   if (card.hidden) return;
   const parts = [el('b', {}, now.phase || ''), `Saldo USDT: ${num(now.usdt)}`, `EMA agora: ${SIDE[now.trend] || '—'}`,
-    `Configuração: ${num(now.margin)} USDT · ${now.leverage}x`];
+    now.margin_pct
+      ? `Margem: ${num(now.margin_pct, 0)}% do USDT livre, mínimo ${num(now.margin)} USDT · ${now.leverage}x`
+        + (now.next_margin ? ` · próxima entrada: ${num(now.next_margin)} USDT` : '')
+      : `Configuração: ${num(now.margin)} USDT · ${now.leverage}x`];
   if (now.error) parts.push(el('span', { class: 'neg' }, `Atenção: ${now.error}`));
   if (now.updated) parts.push(`Atualizado pelo bot às ${hm(new Date(now.updated))}`);
   const body = $('now-body');

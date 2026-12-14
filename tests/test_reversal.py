@@ -62,6 +62,7 @@ class ReversalHarness(unittest.TestCase):
         self.orders = []
         self.submits = []
         self.required = 0
+        self.funded = []
         self.bot = self.make_bot({
             'entered': True, 'side': 1,
             'last_open': dict(LONG_POS, tx='0xopen1', time='2026-12-14T10:00:00+00:00', cost=30_15 * 10**16),
@@ -73,6 +74,7 @@ class ReversalHarness(unittest.TestCase):
     def make_bot(self, state):
         bot = Bot.__new__(Bot)
         bot.margin, bot.leverage, bot.stop_bps = 10 * SIZE, 10 * SIZE, 100
+        bot.margin_bps = 0
         bot.auto_fund_bnb, bot.reserve, bot.signer = False, 10**15, None
         bot.margin_ok = True   # operator override; the guard has its own tests
         bot.auto_gas, bot.gas_threshold, bot.gas_target = False, 7 * 10**15, 15 * 10**15
@@ -111,7 +113,7 @@ class ReversalHarness(unittest.TestCase):
             p('stop_order', return_value=(5 if stop_live else 0,))
             p('signal', side_effect=lambda: chain.signal)
             p('product', return_value=[0, 0, SIZE, 100 * SIZE, 0, True])
-            p('funded_amount', side_effect=lambda *a: self.required)
+            p('funded_amount', side_effect=lambda *a: self.funded.append(a[0]) or self.required)
             p('bnb', side_effect=lambda: chain.bnb)
             p('rpc', return_value={'timestamp': '0x1'})
             stack.enter_context(patch.object(kilo_bot.time, 'time', return_value=NOW_MS / 1000))
@@ -334,12 +336,61 @@ class GasTopUpTests(ReversalHarness):
         self.assertEqual(self.submits, [])
 
     def test_bad_configuration_rejected(self):
-        args = SimpleNamespace(auto_fund_bnb=False, margin_usdt=10, allow_below_documented_min_margin=True,
+        args = SimpleNamespace(auto_fund_bnb=False, margin_usdt=10, margin_pct=kilo_bot.D('0'),
+                               allow_below_documented_min_margin=True,
                                leverage=10, stop_bps=100, reserve_bnb=kilo_bot.D('0.005'), auto_gas=True,
                                gas_threshold_bnb=kilo_bot.D('0.004'), gas_target_bnb=kilo_bot.D('0.015'))
         with patch.object(kilo_bot, 'validate_wallet'), \
              self.assertRaisesRegex(RuntimeError, 'Invalid gas top-up'):
             Bot(args)
+
+
+class DynamicMarginTests(ReversalHarness):
+    def test_share_of_free_usdt_with_configured_minimum(self):
+        bot = self.bot
+        self.assertEqual(bot.entry_margin(), 10 * SIZE)                     # off: fixed margin
+        bot.margin_bps = 4000
+        for usdt, margin in (('16.40', '10'), ('50', '20'), ('33.337', '13.33'), (None, '10')):
+            bot.balance = None if usdt is None else int(kilo_bot.D(usdt) * 10**18)
+            self.assertEqual(bot.entry_margin(), int(kilo_bot.D(margin) * SIZE), usdt)
+
+    def test_open_order_sends_and_records_dynamic_margin(self):
+        bot = self.bot
+        bot.margin_bps, bot.balance, bot.price = 4000, 50 * 10**18, 600 * SIZE
+        bot.point = point(1)
+        sent = {}
+        with patch.object(kilo_bot, 'entry_blocked', return_value=False), \
+             patch.object(kilo_bot, 'fee', return_value=10**14), \
+             patch.object(kilo_bot, 'stop_fees', return_value=(10**14, 10**14)), \
+             patch.object(kilo_bot, 'request_index', return_value=3), \
+             patch.object(kilo_bot, 'request_active', return_value=False), \
+             patch.object(kilo_bot, 'tx', side_effect=lambda *a: sent.setdefault('values', a[3])), \
+             patch.object(bot, 'submit', side_effect=lambda step, item, **kw: sent.update(kw)):
+            self.assertTrue(bot.order('open', True, 'EMA trend'))
+        self.assertEqual(sent['values'][1], 20 * SIZE)
+        self.assertEqual(sent['margin'], 20 * SIZE)
+
+    def test_entry_funds_the_dynamic_margin(self):
+        self.chain.pos = None
+        self.bot.state = {}
+        self.bot.margin_bps = 4000
+        self.chain.signal = point(1)
+        with patch.object(kilo_bot, 'entry_blocked', return_value=False):
+            self.assertEqual(self.cycle(), 'Opening order requested')
+        self.assertEqual(self.funded[-1], 20 * SIZE)                        # 40% of 50 USDT
+
+    def test_settled_open_accepts_the_margin_it_sent(self):
+        bot = self.bot
+        bot.state['order'] = dict(step='open', hash='0xo', index=1, long=True, margin=20 * SIZE,
+                                  balance=50 * 10**18)
+        filled = dict(LONG_POS, margin=20 * SIZE)
+        with patch.object(kilo_bot, 'rpc', return_value={'status': '0x1'}), \
+             patch.object(kilo_bot, 'request_active', return_value=False), \
+             patch.object(kilo_bot, 'position', return_value=[filled]), \
+             patch.object(kilo_bot, 'usdt', return_value=29 * 10**18):
+            self.assertFalse(bot.settle())
+        self.assertNotIn('blocked', bot.state)
+        self.assertEqual(bot.state['last_open']['margin'], 20 * SIZE)
 
 
 class SubmitReserveTests(unittest.TestCase):
