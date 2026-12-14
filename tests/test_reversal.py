@@ -1,0 +1,301 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import kilo_bot  # noqa: E402
+from kilo_bot import Bot, STEP, SIZE  # noqa: E402
+from kilo_signals import Signal, defer_conflicting_entries  # noqa: E402
+
+NOW_MS = 1_797_000_000_000 // STEP * STEP + 60_000   # one minute after a 15m close
+CUTOFF = NOW_MS // STEP * STEP
+LONG_POS = dict(product=5, leverage=10 * SIZE, price=600 * SIZE, margin=30 * SIZE, long=True)
+SHORT_10 = dict(product=5, leverage=10 * SIZE, price=600 * SIZE, margin=10 * SIZE, long=False)
+
+
+def point(side, time=CUTOFF, allow_open=True):
+    return Signal(time, 0, 0, 0, 0, side, side, '', allow_open=allow_open)
+
+
+class Chain:
+    """Fake KiloEx view: one BNB position, pending requests and order-book orders."""
+
+    def __init__(self, pos=None):
+        self.pos = pos
+        self.pending = False
+        self.book_orders = 0
+        self.signal = point(-1)
+
+    def read(self, to, sig, *_):
+        if sig.startswith('allowance'):
+            return (0,) if to == kilo_bot.U and _[2][1] == kilo_bot.TRIGGER else (self.allowance,)
+        if sig.startswith('accountOrderSize'):
+            return (self.book_orders,)
+        raise AssertionError(sig)
+
+
+class ReversalHarness(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.chain = Chain(dict(LONG_POS))
+        self.chain.allowance = 0
+        self.orders = []
+        self.bot = self.make_bot({
+            'entered': True, 'side': 1,
+            'last_open': dict(LONG_POS, tx='0xopen1', time='2026-12-14T10:00:00+00:00', cost=30_15 * 10**16),
+            'stop': dict(index=7, price=594 * SIZE, start=1)})
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_bot(self, state):
+        bot = Bot.__new__(Bot)
+        bot.margin, bot.leverage, bot.stop_bps = 10 * SIZE, 10 * SIZE, 100
+        bot.auto_fund_bnb, bot.reserve, bot.signer = False, 10**15, None
+        bot.margin_ok = True   # operator override; the guard has its own tests
+        bot.base = Path(self.temp.name)
+        bot.path, bot.status_path = bot.base / 'kilo-state.json', bot.base / 'kilo-status.json'
+        bot.state, bot.point, bot.price, bot.pos = state, None, None, None
+        bot.position_observed, bot.balance = False, None
+        bot.persist()
+        return bot
+
+    def restart(self):
+        return self.make_bot(json.loads(self.bot.path.read_text()))
+
+    def cycle(self, bot=None, stop_live=False):
+        bot = bot or self.bot
+        chain = self.chain
+
+        def fake_order(step, is_long, reason):
+            if step == 'open' and kilo_bot.entry_blocked():
+                return False
+            if step == 'open':
+                bot.state['entry_signal'] = bot.point.time
+            self.orders.append((step, is_long, reason, bot.margin if step == 'open' else bot.pos['margin']))
+            bot.state['order'] = dict(step=step, hash=f'0x{len(self.orders)}', index=len(self.orders),
+                                      reason=reason, long=is_long)
+            bot.persist()
+            return True
+
+        with ExitStack() as stack:
+            p = lambda name, **kw: stack.enter_context(patch.object(kilo_bot, name, **kw))
+            p('position', side_effect=lambda: [chain.pos] if chain.pos else [])
+            p('usdt', return_value=50 * 10**18)
+            p('pending_kilo_request', side_effect=lambda: chain.pending)
+            p('read', side_effect=chain.read)
+            p('mark', return_value=600 * SIZE)
+            p('stop_order', return_value=(5 if stop_live else 0,))
+            p('signal', side_effect=lambda: chain.signal)
+            p('product', return_value=[0, 0, SIZE, 100 * SIZE, 0, True])
+            p('funded_amount', return_value=0)
+            stack.enter_context(patch.object(kilo_bot.time, 'time', return_value=NOW_MS / 1000))
+            stack.enter_context(patch.object(bot, 'order', side_effect=fake_order))
+            stack.enter_context(patch.object(bot, 'settle', return_value=bool(bot.state.get('order'))))
+            stack.enter_context(patch.object(bot, 'submit'))
+            bot.run_once()
+        return json.loads(bot.status_path.read_text())['phase']
+
+    def settle_close(self, confirmed=True):
+        """Keeper filled our close: wallet flat, close receipt verified (or not)."""
+        self.chain.pos = None
+        order = self.bot.state.pop('order')
+        close = dict(time=kilo_bot.now(), tx='0xclose1', open_tx='0xopen1',
+                     credit=31 * 10**18 if confirmed else 0, cost=30_15 * 10**16,
+                     pnl=85 * 10**16 if confirmed else None, confirmed=confirmed, reason=order['reason'])
+        self.bot.state['last_close'] = close
+        if not confirmed:
+            self.bot.state['blocked'] = 'Close recorded but a unique USDT payout could not be verified'
+        self.bot.persist()
+
+    def test_opposite_signal_closes_existing_position_with_its_own_margin(self):
+        phase = self.cycle(stop_live=True)
+        self.assertEqual(self.orders, [('close', True, 'EMA reversal', 30 * SIZE)])
+        self.assertIn('closing position', phase)
+        saved = json.loads(self.bot.path.read_text())
+        self.assertEqual(saved['reversal']['side'], -1)
+        self.assertEqual(saved['reversal']['signal_time'], CUTOFF)
+
+    def test_stale_signal_does_not_reverse(self):
+        self.chain.signal = point(-1, time=CUTOFF - STEP)   # not the latest closed candle
+        self.bot.point = self.chain.signal
+        with patch.object(kilo_bot, 'signal', return_value=self.chain.signal):
+            self.assertFalse(kilo_bot.reversal_due(LONG_POS, self.chain.signal, CUTOFF))
+
+    def test_full_reversal_waits_for_every_condition_then_opens_once(self):
+        self.cycle(stop_live=True)
+        # Close request still in flight, before and after a restart: nothing new.
+        self.assertIn('Waiting for on-chain', self.cycle(stop_live=True))
+        self.bot = self.restart()
+        self.assertIn('Waiting for on-chain', self.cycle(stop_live=True))
+        self.assertEqual(len(self.orders), 1)
+        self.settle_close()
+        # Keeper request still active on KiloEx although our receipt is in: hold.
+        self.chain.pending = True
+        self.assertIn('Holding existing KiloEx order', self.cycle(stop_live=True))
+        self.chain.pending = False
+        # Leftover native stop on the order book: cancelled first, no entry.
+        self.cycle(stop_live=True)
+        self.assertEqual(len(self.orders), 1)
+        self.bot.state.pop('stop')
+        self.bot.persist()
+        # Untracked order still in the KiloEx book: wait.
+        self.chain.book_orders = 1
+        self.assertIn('orders are clear', self.cycle())
+        self.chain.book_orders = 0
+        self.chain.allowance = 1   # differs from the exact amount needed
+        self.assertIn('USDT approval requested', self.cycle())
+        self.assertEqual(len(self.orders), 1)
+        self.chain.allowance = 0   # funded_amount is mocked to 0: exact approval now
+        phase = self.cycle()
+        self.assertEqual(phase, 'Opening order requested')
+        self.assertEqual(self.orders[-1], ('open', False, 'EMA reversal', 10 * SIZE))
+        # Repeated cycles and a restart with the open in flight do not re-enter.
+        self.cycle()
+        self.bot = self.restart()
+        self.cycle()
+        self.assertEqual([o[0] for o in self.orders], ['close', 'open'])
+        # Open fills: the same signal repeating later stays a hold.
+        self.bot.state.pop('order')
+        self.bot.state.pop('reversal')
+        self.bot.state.update(side=-1, last_open=dict(SHORT_10, tx='0xopen2', time='2026-12-14T13:05:00+00:00'))
+        self.chain.pos = dict(SHORT_10)
+        self.bot.state['stop'] = dict(index=8, price=606 * SIZE, start=2)
+        self.assertIn('Holding existing position', self.cycle(stop_live=True))
+        self.assertEqual(len(self.orders), 2)
+
+    def test_unverified_close_never_opens_opposite(self):
+        self.cycle(stop_live=True)
+        self.settle_close(confirmed=False)
+        self.bot.state.pop('stop')
+        with self.assertRaisesRegex(RuntimeError, 'payout could not be verified'):
+            self.cycle()
+        self.assertEqual([o[0] for o in self.orders], ['close'])
+
+    def test_signal_flips_back_before_open_cancels_reversal(self):
+        self.cycle(stop_live=True)
+        self.settle_close()
+        self.bot.state.pop('stop')
+        self.chain.signal = point(1, time=CUTOFF)
+        self.bot.point = self.chain.signal
+        self.assertIn('no longer valid', self.cycle())
+        self.assertNotIn('reversal', self.bot.state)
+        self.assertIn('waiting for fresh trend', self.cycle())
+        self.assertEqual([o[0] for o in self.orders], ['close'])
+
+    def test_deferred_entry_window_waits_without_cancelling(self):
+        self.cycle(stop_live=True)
+        self.settle_close()
+        self.bot.state.pop('stop')
+        self.chain.signal = self.bot.point = point(-1, allow_open=False)
+        self.assertIn('deferred entry window', self.cycle())
+        self.assertIn('reversal', self.bot.state)
+        self.assertEqual([o[0] for o in self.orders], ['close'])
+
+
+class MarginGuardTests(ReversalHarness):
+    def test_flip_is_held_when_new_margin_is_below_documented_minimum(self):
+        self.bot.margin_ok = False
+        self.assertIn('EMA flip held', self.cycle(stop_live=True))
+        self.assertEqual(self.orders, [])
+        self.assertNotIn('reversal', self.bot.state)
+        status = json.loads(self.bot.status_path.read_text())
+        self.assertIn('could not be verified on chain', status['margin_note'])
+
+    def test_flat_wallet_does_not_open_below_documented_minimum(self):
+        self.bot.margin_ok = False
+        self.chain.pos = None
+        self.bot.state.pop('stop')
+        self.bot.state['last_close'] = dict(time=kilo_bot.now(), open_tx='0xopen1', confirmed=True)
+        self.assertIn('new entries paused', self.cycle())
+        self.assertEqual(self.orders, [])
+
+    def test_existing_position_without_native_stop_still_closes(self):
+        self.bot.margin_ok = False
+        self.cycle(stop_live=False)
+        self.assertEqual(self.orders, [('close', True, 'Native protection missing', 30 * SIZE)])
+
+
+class DeferralWindowTests(unittest.TestCase):
+    def test_entry_stays_blocked_until_eligible(self):
+        points = [Signal(t * STEP, 0, 0, 0, 0, 1 if t else 0, 1 if t else -1, 'AL' if t == 1 else '')
+                  for t in range(8)]
+        candles = [SimpleNamespace(time=p.time) for p in points]
+        reversals = [(STEP, (False, True))] + [(t * STEP, (False, False)) for t in range(2, 8)]
+        with patch('kilo_signals.reversal_signals', return_value=reversals):
+            got = list(defer_conflicting_entries(candles, points))
+        allow = [p.allow_open for p in got]
+        self.assertEqual(allow[1:6], [False] * 5)   # 5 candles after the opposing reversal
+        self.assertTrue(got[6].allow_open)
+        self.assertEqual(got[6].action, 'AL')
+
+
+class ReportTests(unittest.TestCase):
+    def render(self, **overrides):
+        now = datetime.now(timezone.utc).isoformat()
+        fields = dict(updated=now, phase='ok', error=None, margin=10 * SIZE, leverage=10 * SIZE,
+                      price=None, trend=-1, usdt=None, position=None, position_observed=True,
+                      native_stop=None, pending={}, last_open=None, last_close=None, history=[])
+        fields.update(overrides)
+        with tempfile.TemporaryDirectory() as temp:
+            src, dst = Path(temp) / 's.json', Path(temp) / 'r.txt'
+            src.write_text(json.dumps(fields))
+            subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'kilo_report.py'),
+                            str(src), str(dst)], check=True)
+            return dst.read_text()
+
+    def test_three_states(self):
+        o1 = dict(kind='open', tx='0xo1', time='2026-12-14T10:00:00+00:00', long=True)
+        c1 = dict(kind='close', tx='0xc1', open_tx='0xo1', time='2026-12-14T11:00:00+00:00',
+                  reason='EMA reversal', credit=31 * 10**18, cost=3015 * 10**16, pnl=85 * 10**16, confirmed=True)
+        o2 = dict(kind='open', tx='0xo2', time='2026-12-14T11:05:00+00:00', long=False)
+        c2 = dict(kind='close', tx='0xc2', open_tx='0xo2', time='2026-12-14T12:00:00+00:00',
+                  reason='Native stop loss', credit=0, cost=1005 * 10**16, pnl=None, confirmed=False)
+        o3 = dict(kind='open', tx='0xo3', time='2026-12-14T12:05:00+00:00', long=True)
+        report = self.render(history=[o1, c1, o2, c2, o3], last_open=o3, last_close=c2,
+                             position=dict(long=True, margin=10 * SIZE, leverage=10 * SIZE, price=600 * SIZE))
+        self.assertIn('OPEN | LONG opened 2026-12-14T09:05:00-03:00 | open tx 0xo3', report)
+        self.assertIn('CLOSED | 2026-12-14T08:00:00-03:00 | EMA reversal | close tx 0xc1', report)
+        self.assertIn('Collateral returned to wallet (includes result): 31.00000000 USDT', report)
+        self.assertIn('Realized P&L before BNB gas: +0.85000000 USDT', report)
+        self.assertIn('CLOSE UNVERIFIED | 2026-12-14T09:00:00-03:00 | Native stop loss | close tx 0xc2', report)
+        unverified = report.split('CLOSE UNVERIFIED')[1]
+        self.assertNotIn('+0.0', unverified)
+        self.assertNotIn('0.00000000', unverified)
+        self.assertLess(report.index('0xo3'), report.index('0xc2'))
+        self.assertLess(report.index('0xc2'), report.index('0xc1'))
+
+    def test_vanished_position_is_close_unverified(self):
+        o1 = dict(kind='open', tx='0xo1', time='2026-12-14T10:00:00+00:00', long=True)
+        report = self.render(history=[o1], last_open=o1)
+        self.assertIn('CLOSE UNVERIFIED | LONG', report)
+        self.assertIn('realized P&L not verified', report)
+        self.assertNotIn('Realized P&L before', report)
+
+    def test_confirmed_credit_without_entry_cost_is_not_verified(self):
+        c = dict(kind='close', tx='0xc', open_tx='0xo', time='2026-12-14T11:00:00+00:00',
+                 reason='EMA reversal', credit=31 * 10**18, cost=None, pnl=None, confirmed=True)
+        report = self.render(history=[c], last_close=c)
+        self.assertIn('CLOSE UNVERIFIED', report)
+        self.assertNotIn('Realized P&L before', report)
+
+
+class MarginTests(unittest.TestCase):
+    def test_default_margin_is_ten_usdt(self):
+        with patch.object(sys, 'argv', ['kilo_bot.py', '--check']), \
+             patch.object(kilo_bot, 'Bot') as bot:
+            bot.return_value.state = {}
+            bot.return_value.run_once.return_value = None
+            kilo_bot.main()
+        self.assertEqual(bot.call_args.args[0].margin_usdt, 10)
+
+
+if __name__ == '__main__':
+    unittest.main()
