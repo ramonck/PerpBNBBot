@@ -220,4 +220,8 @@ def defer_conflicting_entries(candles, points):
             if point.band == point.side:
                 yield replace(point, action="AL" if point.side > 0 else "AS", deferred_from=origin)
                 continue
+        elif eligible_at is not None:
+            # Still inside the deferral window: exits stand, but no entry yet.
+            yield replace(point, allow_open=False)
+            continue
         yield point
