@@ -200,7 +200,8 @@ def current(status):
                 open_fee=fee, estimate=estimate,
                 trend=status.get('trend'), price=price and price / 10**8,
                 usdt=status['usdt'] / 10**18 if status.get('usdt') is not None else None,
-                margin=(status.get('margin') or 0) / 10**8, leverage=(status.get('leverage') or 0) / 10**8,
+                margin=(status.get('margin') or 0) / 10**8, margin_pct=status.get('margin_pct'),
+                next_margin=status['next_margin'] / 10**8 if status.get('next_margin') else None, leverage=(status.get('leverage') or 0) / 10**8,
                 position=pos and dict(long=pos['long'], margin=pos['margin'] / 10**8,
                                       leverage=pos['leverage'] / 10**8, entry=pos['price'] / 10**8),
                 unrealized=unreal, stop=stop['price'] / 10**8 if stop and pos else None)

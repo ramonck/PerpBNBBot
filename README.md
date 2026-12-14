@@ -141,3 +141,10 @@ Por isso, abaixo de 20 USDT o bot **não** aumenta a margem: ele pausa novas
 entradas (e mantém a posição em vez de fazer meia reversão) e mostra o motivo no
 relatório. Para tentar mesmo assim, depois de confirmar o mínimo por conta
 própria, use `--allow-below-documented-min-margin`.
+
+Com `--margin-pct N` (0 a 90; padrão 0, desligado) cada **nova** entrada usa N% do
+USDT livre na carteira no momento da entrada, arredondado para baixo em centavos e
+nunca abaixo de `--margin-usdt`. Exemplo com `--margin-usdt 10 --margin-pct 40`:
+com 16,40 USDT livres a margem é 10; com 50 USDT, 20. A alavancagem não muda; o
+que cresce ou encolhe com o saldo é o tamanho da posição. A posição aberta nunca é
+alterada, e o top-up de gas só reserva o USDT da margem mínima.
