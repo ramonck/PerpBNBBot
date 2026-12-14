@@ -52,7 +52,7 @@ Exemplo de inicialização **real**, só depois de verificar a carteira, a rede,
 
 ```bash
 export CREDENTIALS_DIRECTORY='/caminho/privado/das/credenciais'
-python kilo_bot.py --live --margin-usdt 30 --leverage 2 --stop-bps 100 --reserve-bnb 0.005
+python kilo_bot.py --live --margin-usdt 10 --leverage 2 --stop-bps 100 --reserve-bnb 0.005
 ```
 
 `--stop-bps 100` define 1% de distância nominal do preço de referência no momento da solicitação. Sem `--auto-fund-bnb`, o bot não troca BNB por USDT; essa opção é separada e autoriza uma troca inicial se faltar USDT. Sem `--check` ou `--live`, o programa não inicia.
@@ -63,3 +63,19 @@ Para gerar o relatório privado local:
 mkdir -p reports
 python kilo_report.py "$STATE_DIRECTORY/kilo-status.json" reports/status.txt
 ```
+
+### Histórico KiloEx e reversão da EMA
+
+O relatório separa posição aberta, carteira sem posição e fechamento confirmado.
+O histórico do bot registra TX, horário, motivo do fechamento, crédito em USDT
+e P&L realizado quando o débito de abertura e o crédito estão verificados.
+O crédito de saída inclui o colateral devolvido e não é lucro. O P&L em USDT
+não desconta o gas pago separadamente em BNB. O histórico é dos trades que o
+bot acompanhou, não uma importação de todos os trades da carteira.
+
+O bot reconhece os eventos de saída de stop nativo legados e V3. O modo
+`--history-check` lê o recibo de um stop ainda não conciliado sem carregar
+a chave, editar o estado ou enviar transações. A margem padrão neste código
+é 10 USDT; um valor explícito no serviço sobrescreve o padrão. A confirmação
+de EMA oposta usa vela fechada de 15 minutos e aparece no relatório como
+sinal de teste, não como ordem automática nem garantia de lucro.
