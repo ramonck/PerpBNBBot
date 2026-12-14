@@ -13,6 +13,7 @@ TRIGGER = '0x256035e9099c266f2a9bd3bdebc4c3f5a623eaeb'
 BOOK = '0x746c180268825b52fc5ea8057ecf3768037692e2'
 CREATE_STOP = 'CreateDecreaseOrderV3(address,uint256,uint256,uint256,bool,uint256,bool,uint256,bytes)'
 EXECUTE_STOP = 'ExecuteDecreaseOrder(address,uint256,uint256,uint256,bool,uint256,bool,uint256,uint256)'
+EXECUTE_STOP_V3 = 'ExecuteDecreaseOrderV3(address,uint256,uint256,uint256,bool,uint256,bool,uint256,uint256,bytes)'
 EXECUTE_CLOSE = 'ExecuteDecreasePositionV3(address,uint256,uint256,bool,uint256,uint256,uint256,uint256,uint256,bytes)'
 WALLET_TOPIC = '0x'+W[2:].zfill(64)
 PRODUCT_TYPES = ['uint256', 'address', 'uint256', 'uint256', 'uint256', 'bool'] + ['uint256'] * 6
@@ -90,12 +91,13 @@ def words(log):
     return [int.from_bytes(data[i:i+32], 'big') for i in range(0,len(data),32)]
 
 
-def matching_logs(address, signature, start):
+def matching_logs(address, signatures, start):
+    topics = [topic(sig) for sig in signatures]
     latest = int(rpc('eth_blockNumber'),16)
     for end in range(latest, start-1, -2000):
         body = {'jsonrpc':'2.0','id':1,'method':'eth_getLogs','params':[{
             'address':address,'fromBlock':hex(max(start,end-1999)), 'toBlock':hex(end),
-            'topics':[topic(signature),WALLET_TOPIC]}]}
+            'topics':[topics,WALLET_TOPIC]}]}
         reply = rpc_request(body)
         if "error" in reply:
             raise RuntimeError("Could not read BNB Chain logs")
@@ -135,6 +137,7 @@ class Bot:
         self.point = None
         self.price = None
         self.pos = None
+        self.position_observed = False
         self.balance = None
         self.signer = None
         if int(rpc('eth_chainId'),16) != 56:
@@ -154,12 +157,19 @@ class Bot:
     def persist(self):
         save(self.path, self.state)
 
+    def log_history(self, kind, entry):
+        history = self.state.setdefault('history', [])
+        if not any(row['kind'] == kind and row['tx'] == entry['tx'] for row in history):
+            history.append(dict(entry, kind=kind))
+
     def status(self, phase, error=None):
         order = self.state.get('order', {})
         save(self.status_path, dict(updated=now(), phase=phase, error=error, bot='perpbnbbot',
              margin=self.margin, leverage=self.leverage, price=self.price,
              stop_bps=self.stop_bps, position=self.pos, usdt=self.balance,
              trend=None if self.point is None else self.point.side,
+             ema_flip=ema_flip(self.pos, self.point, int(time.time()*1000)//STEP*STEP),
+             position_observed=self.position_observed, history=self.state.get('history', [])[-10:],
              pending={k:order[k] for k in ('step','hash','index','reason') if k in order},
              native_stop=self.state.get('stop'), last_open=self.state.get('last_open'), last_close=self.state.get('last_close')))
 
@@ -196,32 +206,56 @@ class Bot:
                                   start=int(receipt['blockNumber'],16))
         self.persist()
 
-    def record_close(self, order=None, start=None):
+    def inspect_close(self, order=None, start=None):
         stop = self.state.get('stop')
         fill = None
         if order:
-            fill = next((log for log in matching_logs(K,EXECUTE_CLOSE,start)
+            fill = next((log for log in matching_logs(K,(EXECUTE_CLOSE,),start)
                          if words(log)[0] == PRODUCT and words(log)[5] == order['index']), None)
         if fill is None and stop:
-            fill = next((log for log in matching_logs(BOOK,EXECUTE_STOP,start or stop['start'])
-                         if words(log)[:2] == [stop['index'],PRODUCT]), None)
+            fill = next((log for log in matching_logs(BOOK,(EXECUTE_STOP, EXECUTE_STOP_V3),
+                                                    max(start or 0, stop['start']))
+                         if words(log)[:2] == [stop['index'],PRODUCT]
+                         and words(log)[4] == stop['price']
+                         and words(log)[3] == int(self.state['last_open']['long'])), None)
         if fill is None:
             raise RuntimeError('Awaiting confirmed KiloEx closing event')
         fill_hash = fill['transactionHash']
         receipt = rpc('eth_getTransactionReceipt', fill_hash)
-        if not receipt:
-            raise RuntimeError('Awaiting keeper settlement receipt')
+        if not receipt or receipt.get('status') != '0x1':
+            raise RuntimeError('Awaiting successful keeper settlement receipt')
+        if not any(log.get('logIndex') == fill.get('logIndex')
+                   and log['address'].lower() == fill['address'].lower()
+                   and log['topics'] == fill['topics'] and log['data'] == fill['data']
+                   for log in receipt['logs']):
+            raise RuntimeError('KiloEx close event missing from settlement receipt')
+        block = rpc('eth_getBlockByNumber', receipt['blockNumber'], False)
+        if not block or block.get('hash') != receipt.get('blockHash'):
+            raise RuntimeError('KiloEx settlement block could not be verified')
         transfers = [int(log['data'],16) for log in receipt['logs']
                      if log['address'].lower() == U and len(log['topics']) == 3
                      and log['topics'][0] == DEPOSIT_TOPICS[0]
                      and log['topics'][2] == WALLET_TOPIC]
-        credit = sum(transfers)
+        # Do not attribute a batched or ambiguous credit to one close.
+        credit = transfers[0] if len(transfers) == 1 else 0
         entry_cost = self.state.get('last_open', {}).get('cost')
-        self.state['last_close'] = dict(time=now(), tx=fill_hash, credit=credit,
-            pnl=None if entry_cost is None else credit-entry_cost, confirmed=credit>0,
-            reason='Native stop loss' if fill['address'].lower() == BOOK else order['reason'])
-        if not credit:
-            self.state['blocked'] = 'Close recorded but no USDT payout was found in the keeper receipt'
+        native = fill['address'].lower() == BOOK
+        return dict(time=datetime.fromtimestamp(int(block['timestamp'],16), timezone.utc).isoformat(),
+                    tx=fill_hash, open_tx=self.state.get('last_open', {}).get('tx'),
+                    credit=credit, cost=entry_cost,
+                    pnl=None if entry_cost is None or not credit else credit-entry_cost,
+                    confirmed=bool(credit), reason='Native stop loss' if native else order['reason'],
+                    fill_price=words(fill)[7] if native else None)
+
+    def record_close(self, order=None, start=None):
+        close = self.inspect_close(order, start)
+        opened = self.state.get('last_open')
+        if opened and opened.get('tx'):
+            self.log_history('open', opened)
+        self.state['last_close'] = close
+        self.log_history('close', close)
+        if not close['confirmed']:
+            self.state['blocked'] = 'Close recorded but a unique USDT payout could not be verified'
         self.persist()
 
     def settle(self):
@@ -260,6 +294,7 @@ class Bot:
                     self.state['blocked'] = 'Keeper did not confirm expected opening fill'
                 else:
                     self.state['last_open'] = dict(self.pos, time=now(), tx=order['hash'], cost=order['balance']-self.balance)
+                    self.log_history('open', self.state['last_open'])
                     self.state['entered'] = True
                     self.state['side'] = 1 if self.pos['long'] else -1
             else:
@@ -316,10 +351,12 @@ class Bot:
                     target=target)
 
     def run_once(self, check=False):
+        self.position_observed = False
         found = position()
         if len(found) > 1:
             raise RuntimeError('Multiple open KiloEx BNB positions')
         self.pos = found[0] if found else None
+        self.position_observed = True
         self.balance = usdt()
         if not check and self.settle():
             self.status('Waiting for on-chain order confirmation')
@@ -408,18 +445,33 @@ class Bot:
             self.status('Opening order requested')
 
 
+def ema_flip(pos, point, cutoff):
+    if not pos or point is None or point.time != cutoff:
+        return False
+    return point.side == (-1 if pos['long'] else 1)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--margin-usdt', type=D, default=D('30'))
+    parser.add_argument('--margin-usdt', type=D, default=D('10'))
     parser.add_argument('--leverage', type=D, default=D('10'))
     parser.add_argument('--stop-bps', type=int, default=100)
     parser.add_argument('--reserve-bnb', type=D, default=D('0.005'))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check', action='store_true', help='Read-only, no key required')
+    mode.add_argument('--history-check', action='store_true', help='Read-only close receipt inspection')
     mode.add_argument('--live', action='store_true', help='Enable real on-chain transactions')
     parser.add_argument('--auto-fund-bnb', action='store_true', help='Allow a one-time BNB-to-USDT swap')
     args = parser.parse_args()
+    args.check = args.check or args.history_check
     bot = Bot(args)
+    if args.history_check:
+        if position() or pending_kilo_request():
+            raise RuntimeError('Close inspection requires a flat BNB position and no pending request')
+        if not bot.state.get('stop'):
+            raise RuntimeError('No unresolved KiloEx stop to inspect')
+        print(json.dumps(bot.inspect_close()))
+        return
     if args.check:
         if bot.state.get('order'):
             raise RuntimeError('Existing bot transaction in progress')
