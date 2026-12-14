@@ -57,6 +57,16 @@ python kilo_bot.py --live --margin-usdt 10 --leverage 2 --stop-bps 100 --reserve
 
 `--stop-bps 100` define 1% de distância nominal do preço de referência no momento da solicitação. Sem `--auto-fund-bnb`, o bot não troca BNB por USDT; essa opção é separada e autoriza uma troca inicial se faltar USDT. Sem `--check` ou `--live`, o programa não inicia.
 
+### Recarga automática de gas (`--auto-gas`)
+
+Com `--auto-gas`, quando a carteira está **sem posição** e sem ordem pendente e o
+saldo de BNB cai abaixo de `--gas-threshold-bnb` (padrão 0,007), o bot troca USDT
+por BNB na PancakeSwap até `--gas-target-bnb` (padrão 0,015; máximo 0,05). Aprova
+só o valor exato, recusa cotação mais de 3% pior que o oráculo, não usa o USDT
+necessário para a próxima entrada, faz no máximo uma recarga por hora e revoga a
+aprovação restante depois. Nunca roda com posição aberta, então não atrasa um
+fechamento. Requer `reserva < limite < alvo`.
+
 Para gerar o relatório privado local:
 
 ```bash
