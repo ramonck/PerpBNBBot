@@ -281,11 +281,15 @@ class GasTopUpTests(ReversalHarness):
         self.assertEqual([a.lower() for a in path], [kilo_bot.U, kilo_bot.B])
         self.assertLessEqual(max_in, out * 600 * 1009 // 1000)   # 0.3% quote + 0.5% slippage cap
         # Settlement clears the request and starts the cooldown.
-        self.bot.state['order'] = dict(step='gas_swap', hash='0xg')
+        self.bot.state['order'] = dict(step='gas_swap', hash='0xg', out=gas['out'], balance=55 * 10**18)
+        self.bot.balance = 50 * 10**18
         with patch.object(kilo_bot, 'rpc', return_value={'status': '0x1'}):
             self.assertFalse(self.bot.settle())
         self.assertNotIn('gas', self.bot.state)
         self.assertIn('gas_last', self.bot.state)
+        logged = [row for row in self.bot.state['history'] if row['kind'] == 'gas']
+        self.assertEqual(len(logged), 1)
+        self.assertEqual((logged[0]['tx'], logged[0]['bnb'], logged[0]['usdt']), ('0xg', gas['out'], 5 * 10**18))
 
     def test_leftover_router_allowance_is_revoked(self):
         self.chain.gas_allowance = 5

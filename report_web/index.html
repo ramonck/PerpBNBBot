@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>perpbnbbot · relatório diário</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>perpbnbbot · KiloEx BNB/USD</h1>
+      <h2 id="title">Carregando…</h2>
+      <div class="sub" id="generated"></div>
+    </div>
+    <nav class="nav">
+      <a id="prev" href="#">‹ Anterior</a>
+      <a id="today" href="#">Hoje</a>
+      <a id="next" href="#">Próximo ›</a>
+    </nav>
+  </header>
+  <p class="notes warn" id="note" hidden></p>
+  <section class="tiles" id="tiles"></section>
+  <div class="card" id="now" hidden><h3>Agora</h3><div id="now-body"></div></div>
+  <div class="card">
+    <h3>Preço e sinal EMA (velas de 15 min)</h3>
+    <div class="chart-wrap" id="price"></div>
+    <div class="legend">
+      <span><i class="sw long"></i>EMA LONG</span>
+      <span><i class="sw short"></i>EMA SHORT</span>
+      <span><i class="ln"></i>Preço BNB (fechamento 15 min)</span>
+      <span><b class="tri long">▲</b><b class="tri short">▼</b> abertura LONG / SHORT</span>
+      <span><b class="dot">●</b> fechamento</span>
+    </div>
+  </div>
+  <div class="card"><h3>Linha do tempo</h3><div id="timeline"></div></div>
+  <div class="card">
+    <h3>Resultado realizado por dia <span class="hint">(clique numa barra para abrir o dia)</span></h3>
+    <div class="chart-wrap" id="bars"></div>
+  </div>
+  <div class="card days">
+    <h3>Histórico</h3>
+    <table>
+      <thead><tr><th>Dia</th><th class="n">Resultado (USDT)</th><th class="n">Acumulado</th>
+        <th class="n">Fechamentos</th><th class="n">Top-ups</th><th class="n">Sinais</th><th>EMA no fim</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </div>
+  <p class="notes">Resultados realizados antes do gas pago em BNB; só contam fechamentos com pagamento único
+    verificado na carteira. O resultado não realizado da posição aberta é estimado pelo preço do oráculo, antes de
+    taxas e funding. Os sinais EMA são recalculados das velas fechadas de 15 min da Aster com a mesma regra do bot
+    (janela de 500 velas). Os dados são atualizados a cada 30 minutos.</p>
+</main>
+<div class="tip" id="tip" hidden></div>
+</body>
+</html>
