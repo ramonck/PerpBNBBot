@@ -1,6 +1,6 @@
 # PerpBNBBot
 
-Bot em Python para o perpétuo **BNB/USD na KiloEx**, na **BNB Chain** (chain ID 56). A estratégia define o lado da próxima entrada; se já houver posição, uma mudança da EMA por si só não fecha nem inverte a operação. O projeto não usa LLM, navegador nem serviço de carteiras de terceiros.
+Bot em Python para o perpétuo **BNB/USD na KiloEx**, na **BNB Chain** (chain ID 56). A estratégia define o lado da entrada; com posição aberta, uma EMA oposta confirmada em vela fechada de 15 min fecha a posição e só depois abre o lado oposto. O projeto não usa LLM, navegador nem serviço de carteiras de terceiros.
 
 > O modo real assina transações e pode perder a margem. Stop nativo não garante preço de execução nem evita toda liquidação. Comece com a checagem sem assinatura; ela não é um backtest.
 
@@ -75,7 +75,33 @@ bot acompanhou, não uma importação de todos os trades da carteira.
 
 O bot reconhece os eventos de saída de stop nativo legados e V3. O modo
 `--history-check` lê o recibo de um stop ainda não conciliado sem carregar
-a chave, editar o estado ou enviar transações. A margem padrão neste código
-é 10 USDT; um valor explícito no serviço sobrescreve o padrão. A confirmação
-de EMA oposta usa vela fechada de 15 minutos e aparece no relatório como
-sinal de teste, não como ordem automática nem garantia de lucro.
+a chave, editar o estado ou enviar transações.
+
+Cada trade aparece como **OPEN**, **CLOSED** ou **CLOSE UNVERIFIED**. Só é
+CLOSED quando há recibo de liquidação com um único crédito em USDT e o débito
+de abertura conhecido; então o relatório mostra horário, motivo, hash da TX,
+colateral devolvido (inclui o resultado) e P&L realizado antes do gas em BNB.
+Sem recibo ou crédito verificável, fica CLOSE UNVERIFIED e nenhum P&L é exibido
+(nunca zero).
+
+### Reversão da EMA
+
+Com posição aberta, se o sinal EMA da última vela **fechada** de 15 min for o
+lado oposto, o bot grava a intenção de reversão no estado e pede o fechamento.
+A entrada oposta só sai depois de: recibo de liquidação confirmado com crédito
+único, carteira sem posição BNB, nenhuma solicitação pendente na KiloEx,
+nenhuma ordem no livro (stop nativo antigo cancelado) e nova checagem do sinal.
+Se o sinal voltar, a reversão é cancelada; se a entrada estiver adiada pelo
+filtro de reversão, ela espera. Cada vela fechada só pode gerar uma entrada,
+e o pedido gravado antes do envio impede entrada dupla após reinício.
+
+### Margem
+
+A margem padrão para **novas** posições é 10 USDT; posições, ordens, stops e
+alavancagem existentes não são alterados (o fechamento usa a margem da própria
+posição). A documentação da KiloEx indica margem mínima de abertura de 20 USDT,
+variando com a alavancagem, e não há leitura on-chain conhecida desse mínimo.
+Por isso, abaixo de 20 USDT o bot **não** aumenta a margem: ele pausa novas
+entradas (e mantém a posição em vez de fazer meia reversão) e mostra o motivo no
+relatório. Para tentar mesmo assim, depois de confirmar o mínimo por conta
+própria, use `--allow-below-documented-min-margin`.
