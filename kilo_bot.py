@@ -17,6 +17,9 @@ EXECUTE_STOP_V3 = 'ExecuteDecreaseOrderV3(address,uint256,uint256,uint256,bool,u
 EXECUTE_CLOSE = 'ExecuteDecreasePositionV3(address,uint256,uint256,bool,uint256,uint256,uint256,uint256,uint256,bytes)'
 WALLET_TOPIC = '0x'+W[2:].zfill(64)
 PRODUCT_TYPES = ['uint256', 'address', 'uint256', 'uint256', 'uint256', 'bool'] + ['uint256'] * 6
+# KiloEx docs: "minimum open margin should be no less than $20" (varies by leverage).
+# No on-chain getter for it is known, so a smaller margin is never assumed to work.
+DOCUMENTED_MIN_MARGIN = 20 * SIZE
 DEPOSIT_TOPICS = ['0x'+keccak(text='Transfer(address,address,uint256)').hex(),
                   None, '0x'+W[2:].zfill(64)]
 
@@ -127,6 +130,7 @@ class Bot:
         validate_wallet()
         self.auto_fund_bnb = args.auto_fund_bnb
         self.margin = int(args.margin_usdt * SIZE)
+        self.margin_ok = self.margin >= DOCUMENTED_MIN_MARGIN or args.allow_below_documented_min_margin
         self.leverage = int(args.leverage * SIZE)
         self.stop_bps = args.stop_bps
         self.reserve = int(args.reserve_bnb * WEI)
@@ -154,6 +158,15 @@ class Bot:
             if self.signer.address.lower() != W:
                 raise RuntimeError('Unexpected wallet')
 
+    def margin_note(self):
+        if self.margin >= DOCUMENTED_MIN_MARGIN:
+            return None
+        if self.margin_ok:
+            return ('Margin is below the KiloEx documented 20 USDT minimum; entries enabled by operator '
+                    'override, minimum not verified on chain')
+        return ('New entries paused: margin is below the KiloEx documented 20 USDT minimum and the '
+                'minimum could not be verified on chain; margin was not increased')
+
     def persist(self):
         save(self.path, self.state)
 
@@ -165,13 +178,13 @@ class Bot:
     def status(self, phase, error=None):
         order = self.state.get('order', {})
         save(self.status_path, dict(updated=now(), phase=phase, error=error, bot='perpbnbbot',
-             margin=self.margin, leverage=self.leverage, price=self.price,
+             margin=self.margin, leverage=self.leverage, margin_note=self.margin_note(), price=self.price,
              stop_bps=self.stop_bps, position=self.pos, usdt=self.balance,
              trend=None if self.point is None else self.point.side,
              ema_flip=ema_flip(self.pos, self.point, int(time.time()*1000)//STEP*STEP),
              position_observed=self.position_observed, history=self.state.get('history', [])[-10:],
              pending={k:order[k] for k in ('step','hash','index','reason') if k in order},
-             native_stop=self.state.get('stop'), last_open=self.state.get('last_open'), last_close=self.state.get('last_close')))
+             native_stop=self.state.get('stop'), reversal=self.state.get('reversal'), last_open=self.state.get('last_open'), last_close=self.state.get('last_close')))
 
     def submit(self, step, item, **metadata):
         rawcall(item)
@@ -297,6 +310,7 @@ class Bot:
                     self.log_history('open', self.state['last_open'])
                     self.state['entered'] = True
                     self.state['side'] = 1 if self.pos['long'] else -1
+                    self.state.pop('reversal', None)
             else:
                 if self.pos:
                     self.state['blocked'] = 'Keeper did not confirm a full close'
@@ -318,6 +332,8 @@ class Bot:
             if index and request_active(direction,index):
                 raise RuntimeError(f'Untracked pending KiloEx {direction} request')
         if step == 'open':
+            # Consume this closed candle before signing so no retry or restart reuses it.
+            self.state['entry_signal'] = self.point.time
             ef, stop_fee = stop_fees()
             trigger = self.price*(10000-self.stop_bps if is_long else 10000+self.stop_bps)//10000
             types = ['uint256','uint256','uint256','bool','uint256','uint256','bytes32','uint256','uint256','bytes']
@@ -404,13 +420,29 @@ class Bot:
         side = self.point.side
         if check:
             print(json.dumps(dict(position=self.pos, margin=self.margin, leverage=self.leverage,
-                usdt=self.balance, bnb=bnb(), price=self.price, signal=side,
+                usdt=self.balance, bnb=bnb(), price=self.price, signal=side, margin_note=self.margin_note(),
                 execution_fee=fee(), native_stop_fees=stop_fees(), stop_breached=stopped)))
             return
         if self.pos:
             if not self.state.get('entered'):
                 self.state.update(entered=True, side=sign)
                 self.persist()
+            if reversal_due(self.pos, self.point, cutoff) and not self.margin_ok:
+                # Never half-reverse: keep the position (and its native stop) when the
+                # opposite entry could not be opened at the configured margin.
+                if native_live:
+                    self.status('EMA flip held: opposite entry not allowed at configured margin')
+                    return
+            elif reversal_due(self.pos, self.point, cutoff):
+                # Persist the intent before the close is signed, so a restart resumes
+                # the same reversal instead of treating the flat wallet as a new entry.
+                self.state['reversal'] = dict(signal_time=self.point.time, side=self.point.side,
+                                              from_long=self.pos['long'], requested=now(),
+                                              open_tx=self.state.get('last_open', {}).get('tx'))
+                self.persist()
+                if self.order('close', self.pos['long'], 'EMA reversal'):
+                    self.status('EMA reversal: closing position before opposite entry')
+                return
             if not native_live:
                 self.order('close',self.pos['long'],'Native protection missing')
                 self.status('Closing position without verified native protection')
@@ -421,9 +453,21 @@ class Bot:
             raise RuntimeError('Position disappeared outside a tracked close')
         if self.state.get('last_open', {}).get('time','') > self.state.get('last_close', {}).get('time',''):
             raise RuntimeError('Position disappeared outside a tracked close')
+        if not self.margin_ok:
+            self.status('Flat, new entries paused: margin below KiloEx documented minimum')
+            return
+        if self.state.get('reversal'):
+            waiting = self.reversal_pending_reason()
+            if waiting:
+                self.status(f'EMA reversal: {waiting}')
+                return
+            side = self.point.side
         if not side or (self.state.get('entered') and
                        (side == self.state.get('side') or not self.point.allow_open)):
             self.status('Flat, waiting for fresh trend')
+            return
+        if self.point.time == self.state.get('entry_signal'):
+            self.status('Flat, entry already used for this closed candle')
             return
         if entry_blocked():
             self.status('Entry blocked: KiloEx position or order exists')
@@ -441,8 +485,39 @@ class Bot:
             self.submit('approve',tx(U,'approve(address,uint256)',['address','uint256'],[K,required]))
             self.status('USDT approval requested')
             return
-        if self.order('open', side == 1, 'EMA trend'):
+        reason = 'EMA reversal' if self.state.get('reversal') else 'EMA trend'
+        if self.order('open', side == 1, reason):
             self.status('Opening order requested')
+
+    def reversal_pending_reason(self):
+        """Return why an opposite entry must still wait, or None when it may open now."""
+        reversal = self.state['reversal']
+        closed = self.state.get('last_close') or {}
+        if self.state.get('order'):
+            return 'waiting for pending bot transaction'
+        if (not closed or closed.get('open_tx') != reversal.get('open_tx')
+                or closed.get('time', '') < reversal['requested'] or not closed.get('confirmed')):
+            return 'waiting for verified close settlement'
+        if self.state.get('stop'):
+            return 'waiting for leftover native stop cancellation'
+        if entry_blocked():
+            return 'waiting until position, pending requests and orders are clear'
+        # Recheck against the newest closed 15m candle (refreshed by run_once each candle).
+        fresh = self.point
+        if fresh is None or fresh.time != int(time.time()*1000)//STEP*STEP:
+            fresh = self.point = signal()
+        if fresh.side != reversal['side'] or fresh.time < reversal['signal_time']:
+            self.state.pop('reversal')
+            self.persist()
+            return 'cancelled, signal no longer valid after the close'
+        if not fresh.allow_open:
+            return 'waiting for deferred entry window'
+        return None
+
+
+def reversal_due(pos, point, cutoff):
+    """An open position meets an opposite EMA side on the latest closed 15m candle."""
+    return ema_flip(pos, point, cutoff)
 
 
 def ema_flip(pos, point, cutoff):
@@ -461,6 +536,8 @@ def main():
     mode.add_argument('--check', action='store_true', help='Read-only, no key required')
     mode.add_argument('--history-check', action='store_true', help='Read-only close receipt inspection')
     mode.add_argument('--live', action='store_true', help='Enable real on-chain transactions')
+    parser.add_argument('--allow-below-documented-min-margin', action='store_true',
+                        help='Open new positions with margin under the KiloEx documented 20 USDT minimum')
     parser.add_argument('--auto-fund-bnb', action='store_true', help='Allow a one-time BNB-to-USDT swap')
     args = parser.parse_args()
     args.check = args.check or args.history_check

@@ -81,12 +81,12 @@ class HistoryTests(unittest.TestCase):
                 subprocess.run([sys.executable, str(Path(__file__).with_name('kilo_report.py')),
                                 str(src), str(dst)], check=True)
                 return dst.read_text()
-            self.assertIn('close not reconciled',render())
+            self.assertIn('CLOSE UNVERIFIED',render())
             self.assertIn('Position: not verified',render(position_observed=False))
-            self.assertIn('test signal only',render(position=dict(long=True,margin=10**9,
+            self.assertIn('reversal close is handled',render(position=dict(long=True,margin=10**9,
                          leverage=10**9,price=44345658332),ema_flip=True))
             closed = render(last_close=self.inspected())
-            self.assertIn('Latest trade closed',closed)
+            self.assertIn('CLOSED | ',closed)
             self.assertIn('-3.80102696 USDT', closed)
             self.assertIn('26.34897304 USDT',closed)
 
