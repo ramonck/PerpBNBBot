@@ -7,7 +7,9 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from eth_abi import decode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kilo_bot  # noqa: E402
@@ -32,10 +34,21 @@ class Chain:
         self.pending = False
         self.book_orders = 0
         self.signal = point(-1)
+        self.bnb = 10**17
+        self.gas_allowance = 0
+        self.gas_premium = 1003   # router quote vs oracle, per mille
 
     def read(self, to, sig, *_):
         if sig.startswith('allowance'):
-            return (0,) if to == kilo_bot.U and _[2][1] == kilo_bot.TRIGGER else (self.allowance,)
+            spender = _[2][1]
+            if to == kilo_bot.U and spender == kilo_bot.TRIGGER:
+                return (0,)
+            if to == kilo_bot.U and spender == kilo_bot.P:
+                return (self.gas_allowance,)
+            return (self.allowance,)
+        if sig.startswith('getAmountsIn'):
+            out = _[2][0]
+            return ([out * 600 * self.gas_premium // 1000, out],)
         if sig.startswith('accountOrderSize'):
             return (self.book_orders,)
         raise AssertionError(sig)
@@ -47,6 +60,8 @@ class ReversalHarness(unittest.TestCase):
         self.chain = Chain(dict(LONG_POS))
         self.chain.allowance = 0
         self.orders = []
+        self.submits = []
+        self.required = 0
         self.bot = self.make_bot({
             'entered': True, 'side': 1,
             'last_open': dict(LONG_POS, tx='0xopen1', time='2026-12-14T10:00:00+00:00', cost=30_15 * 10**16),
@@ -60,6 +75,7 @@ class ReversalHarness(unittest.TestCase):
         bot.margin, bot.leverage, bot.stop_bps = 10 * SIZE, 10 * SIZE, 100
         bot.auto_fund_bnb, bot.reserve, bot.signer = False, 10**15, None
         bot.margin_ok = True   # operator override; the guard has its own tests
+        bot.auto_gas, bot.gas_threshold, bot.gas_target = False, 7 * 10**15, 15 * 10**15
         bot.base = Path(self.temp.name)
         bot.path, bot.status_path = bot.base / 'kilo-state.json', bot.base / 'kilo-status.json'
         bot.state, bot.point, bot.price, bot.pos = state, None, None, None
@@ -95,11 +111,14 @@ class ReversalHarness(unittest.TestCase):
             p('stop_order', return_value=(5 if stop_live else 0,))
             p('signal', side_effect=lambda: chain.signal)
             p('product', return_value=[0, 0, SIZE, 100 * SIZE, 0, True])
-            p('funded_amount', return_value=0)
+            p('funded_amount', side_effect=lambda *a: self.required)
+            p('bnb', side_effect=lambda: chain.bnb)
+            p('rpc', return_value={'timestamp': '0x1'})
             stack.enter_context(patch.object(kilo_bot.time, 'time', return_value=NOW_MS / 1000))
             stack.enter_context(patch.object(bot, 'order', side_effect=fake_order))
             stack.enter_context(patch.object(bot, 'settle', return_value=bool(bot.state.get('order'))))
-            stack.enter_context(patch.object(bot, 'submit'))
+            stack.enter_context(patch.object(bot, 'submit', side_effect=lambda step, item, **kw:
+                                             self.submits.append((step, item))))
             bot.run_once()
         return json.loads(bot.status_path.read_text())['phase']
 
@@ -115,6 +134,7 @@ class ReversalHarness(unittest.TestCase):
             self.bot.state['blocked'] = 'Close recorded but a unique USDT payout could not be verified'
         self.bot.persist()
 
+class ReversalTests(ReversalHarness):
     def test_opposite_signal_closes_existing_position_with_its_own_margin(self):
         phase = self.cycle(stop_live=True)
         self.assertEqual(self.orders, [('close', True, 'EMA reversal', 30 * SIZE)])
@@ -221,6 +241,122 @@ class MarginGuardTests(ReversalHarness):
         self.bot.margin_ok = False
         self.cycle(stop_live=False)
         self.assertEqual(self.orders, [('close', True, 'Native protection missing', 30 * SIZE)])
+
+
+class GasTopUpTests(ReversalHarness):
+    """Auto gas: USDT -> BNB top-up while flat."""
+
+    def setUp(self):
+        super().setUp()
+        self.chain.pos = None
+        self.bot.state.pop('stop')
+        self.bot.state['last_close'] = dict(time=kilo_bot.now(), open_tx='0xopen1', confirmed=True)
+        self.bot.auto_gas = True
+        self.bot.reserve = 5 * 10**15
+        self.chain.bnb = 53 * 10**14            # 0.0053 BNB, below the 0.007 threshold
+
+    def test_low_bnb_approves_exact_amount_then_swaps_then_settles(self):
+        self.assertEqual(self.cycle(), 'BNB gas top-up: USDT approval requested')
+        gas = self.bot.state['gas']
+        self.assertEqual(gas['out'], 15 * 10**15 - 53 * 10**14)
+        self.assertEqual(self.submits[-1][0], 'gas_approve')
+        self.assertEqual(self.orders, [])     # no entry while topping up
+        # Restart mid-flow keeps the same request.
+        self.bot = self.restart()
+        self.bot.auto_gas, self.bot.reserve = True, 5 * 10**15   # flags come back from argv
+        self.assertEqual(self.bot.state['gas'], gas)
+        self.chain.gas_allowance = gas['max_in']
+        wallet = '0x' + '45' * 20
+        with patch.object(kilo_bot, 'W', wallet):
+            self.assertEqual(self.cycle(), 'BNB gas top-up: USDT to BNB swap requested')
+        step, item = self.submits[-1]
+        self.assertEqual(step, 'gas_swap')
+        self.assertEqual(item['to'], kilo_bot.P)
+        self.assertEqual(item['value'], hex(0))
+        data = bytes.fromhex(item['data'][2:])
+        self.assertEqual(data[:4], kilo_bot.keccak(
+            text='swapTokensForExactETH(uint256,uint256,address[],address,uint256)')[:4])
+        out, max_in, path, to, _ = decode(['uint256', 'uint256', 'address[]', 'address', 'uint256'], data[4:])
+        self.assertEqual((out, max_in, to), (gas['out'], gas['max_in'], wallet))
+        self.assertEqual([a.lower() for a in path], [kilo_bot.U, kilo_bot.B])
+        self.assertLessEqual(max_in, out * 600 * 1009 // 1000)   # 0.3% quote + 0.5% slippage cap
+        # Settlement clears the request and starts the cooldown.
+        self.bot.state['order'] = dict(step='gas_swap', hash='0xg')
+        with patch.object(kilo_bot, 'rpc', return_value={'status': '0x1'}):
+            self.assertFalse(self.bot.settle())
+        self.assertNotIn('gas', self.bot.state)
+        self.assertIn('gas_last', self.bot.state)
+
+    def test_leftover_router_allowance_is_revoked(self):
+        self.chain.gas_allowance = 5
+        self.assertEqual(self.cycle(), 'Removing leftover gas top-up USDT allowance')
+        self.assertEqual(self.submits[-1][0], 'revoke_gas_allowance')
+
+    def test_enough_bnb_goes_straight_to_entry(self):
+        self.chain.bnb = 8 * 10**15
+        self.assertEqual(self.cycle(), 'Opening order requested')
+        self.assertNotIn('gas', self.bot.state)
+        self.assertEqual([s[0] for s in self.submits], [])
+
+    def test_bad_quote_versus_oracle_is_refused(self):
+        self.chain.gas_premium = 1040
+        with self.assertRaisesRegex(RuntimeError, 'exceeds oracle value'):
+            self.cycle()
+        self.assertEqual(self.submits, [])
+        self.assertNotIn('gas', self.bot.state)
+
+    def test_price_moved_after_approval_requotes(self):
+        self.cycle()
+        self.chain.gas_allowance = self.bot.state['gas']['max_in']
+        self.chain.gas_premium = 1015
+        self.assertEqual(self.cycle(), 'BNB gas top-up: price moved, re-quoting')
+        self.assertNotIn('gas', self.bot.state)
+        self.assertEqual([s[0] for s in self.submits], ['gas_approve'])
+
+    def test_cooldown_skips_top_up(self):
+        self.bot.state['gas_last'] = NOW_MS / 1000 - 60
+        self.assertEqual(self.cycle(), 'Opening order requested')
+        self.assertEqual(self.submits, [])
+
+    def test_top_up_never_eats_next_entry_margin(self):
+        self.required = 50 * 10**18 - 10**18   # wallet has 50 USDT; top-up costs ~5.8
+        self.cycle()
+        self.assertNotIn('gas', self.bot.state)
+        self.assertFalse([s for s in self.submits if s[0] in kilo_bot.GAS_STEPS])
+
+    def test_off_by_default(self):
+        self.bot.auto_gas = False
+        self.assertEqual(self.cycle(), 'Opening order requested')
+        self.assertEqual(self.submits, [])
+
+    def test_bad_configuration_rejected(self):
+        args = SimpleNamespace(auto_fund_bnb=False, margin_usdt=10, allow_below_documented_min_margin=True,
+                               leverage=10, stop_bps=100, reserve_bnb=kilo_bot.D('0.005'), auto_gas=True,
+                               gas_threshold_bnb=kilo_bot.D('0.004'), gas_target_bnb=kilo_bot.D('0.015'))
+        with patch.object(kilo_bot, 'validate_wallet'), \
+             self.assertRaisesRegex(RuntimeError, 'Invalid gas top-up'):
+            Bot(args)
+
+
+class SubmitReserveTests(unittest.TestCase):
+    def submit(self, step, bnb_balance):
+        bot = Bot.__new__(Bot)
+        bot.reserve, bot.state = 5 * 10**15, {}
+        bot.persist = lambda: None
+        bot.signer = MagicMock()
+        bot.signer.sign_transaction.return_value = SimpleNamespace(hash=b'\x01' * 32, raw_transaction=b'\x02')
+        replies = {'eth_getTransactionCount': '0x1', 'eth_sendRawTransaction': '0x' + '01' * 32}
+        with patch.object(kilo_bot, 'rawcall'), \
+             patch.object(kilo_bot, 'estimate', return_value=(100_000, 10**8)), \
+             patch.object(kilo_bot, 'bnb', return_value=bnb_balance), \
+             patch.object(kilo_bot, 'rpc', side_effect=lambda m, *a: replies[m]):
+            bot.submit(step, dict(to=kilo_bot.P, data='0x', value=hex(0)))
+
+    def test_gas_steps_may_use_reserve_but_entries_may_not(self):
+        self.submit('gas_swap', 3 * 10**15)
+        self.submit('gas_approve', 3 * 10**15)
+        with self.assertRaisesRegex(RuntimeError, 'Insufficient BNB'):
+            self.submit('approve', 3 * 10**15)
 
 
 class DeferralWindowTests(unittest.TestCase):
