@@ -29,6 +29,8 @@ WINDOW = 500            # the bot computes each signal from exactly 500 closed c
 BACKFILL_DAYS = 7
 KEEP_DAYS = 120
 FALLBACK_RPC = 'https://bsc-dataseed.bnbchain.org'
+NOTES = dict(signals='Sinais EMA não atualizados nesta execução: {}',
+             costs='Custos de rede antigos não consultados: {}')
 TX = re.compile(r'0x[0-9a-fA-F]{64}')
 DAY_FORMAT = 2         # bump to rewrite every stored day file once after a format change
 KLINES = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit={}'
@@ -166,7 +168,7 @@ def wallet_costs(state, history, cache, fetch=True):
                                      * int(receipt.get('effectiveGasPrice') or sent['gasPrice'], 16),
                                      value=int(sent['value'], 16) if ok else 0)
             except Exception as failure:   # costs are informative; never fail the report
-                error = f'Custos de rede antigos não consultados: {failure}'
+                error = str(failure)
         if tx in cache:
             rows[tx] = dict(cache[tx], time=row.get('time'),
                             step='open' if row['kind'] == 'open' else 'gas_swap', tracked=False)
@@ -213,7 +215,7 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
     (out_dir / 'day').mkdir(parents=True, exist_ok=True)
     archive_dir.mkdir(parents=True, exist_ok=True)
     signals = load_json(archive_dir / 'signals.json', {})
-    note = None
+    notes = []
     try:
         if candles is None and fetch:
             newest = max(map(int, signals), default=0)
@@ -222,7 +224,7 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
         if candles:
             update_signals(signals, candles, int(now.timestamp() * 1000))
     except Exception as error:   # stale signals beat no report
-        note = f'Sinais EMA não atualizados nesta execução: {error}'
+        notes.append(dict(code='signals', detail=str(error)))
     keep = int((now - timedelta(days=KEEP_DAYS)).timestamp() * 1000)
     signals = {t: s for t, s in signals.items() if int(t) >= keep}
     save_json(archive_dir / 'signals.json', signals)
@@ -231,7 +233,9 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
     cache = load_json(archive_dir / 'costs.json', {})
     costs, cost_note = wallet_costs(state, history, cache, fetch)
     save_json(archive_dir / 'costs.json', cache)
-    note = '; '.join(n for n in (note, cost_note) if n) or None
+    if cost_note:
+        notes.append(dict(code='costs', detail=cost_note))
+    note = '; '.join(NOTES[n['code']].format(n['detail']) for n in notes) or None   # legacy, Portuguese
     times = sorted(map(int, signals))
     closes_at = {t: signals[str(t)]['close'] for t in times}
     fallback = (status or {}).get('price')
@@ -316,7 +320,7 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
     save_json(archive_dir / 'format.json', dict(day=DAY_FORMAT))
     save_json(out_dir / 'summary.json', dict(
         generated=now.astimezone(ZONE).isoformat(timespec='seconds'), today=today.isoformat(),
-        note=note, now=current(status), costs_tracked_from=tracked_from and tracked_from.isoformat(),
+        note=note, notes=notes, now=current(status), costs_tracked_from=tracked_from and tracked_from.isoformat(),
         days=summary, weeks=[weeks[k] for k in sorted(weeks)]))
     return summary
 
