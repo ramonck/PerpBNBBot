@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PerpBNBBot · EMA trend bot for the BNB/USD perpetual</title>
+<meta name="description" content="Open-source Python bot that trades the KiloEx BNB/USD perpetual on BNB Chain with an EMA trend rule, native stops, verified settlement and transparent costs.">
+<link rel="stylesheet" href="site.css">
+<script src="site.js" defer></script>
+</head>
+<body>
+<header class="hero">
+  <nav class="top">
+    <span class="brand">PerpBNBBot</span>
+    <div class="top-right">
+      <a class="gh" href="https://github.com/ramonck/PerpBNBBot" data-i18n="nav.github">View on GitHub</a>
+      <div class="lang" role="group" aria-label="Language">
+        <button type="button" data-lang="en">EN</button><button type="button" data-lang="pt">PT</button><button type="button" data-lang="es">ES</button>
+      </div>
+    </div>
+  </nav>
+  <div class="hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow" data-i18n="hero.eyebrow">Open source · Python · BNB Chain</p>
+      <h1 data-i18n="hero.title">Trend-following on the BNB/USD perpetual, on autopilot.</h1>
+      <p class="lede" data-i18n="hero.lede">PerpBNBBot reads closed 15-minute candles, follows an EMA trend rule, opens with a native stop already attached and flips sides only after the previous close is verified on chain.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/ramonck/PerpBNBBot" data-i18n="hero.cta">Get the code</a>
+        <a class="btn" href="#how" data-i18n="hero.cta2">How it works</a>
+      </div>
+    </div>
+    <figure class="hero-chart" aria-label="BNB price with the bot's EMA side">
+      <svg id="hero-svg" viewBox="0 0 640 360" role="img"></svg>
+      <figcaption>
+        <span><i class="sw long"></i><span data-i18n="legend.long">EMA long</span></span>
+        <span><i class="sw short"></i><span data-i18n="legend.short">EMA short</span></span>
+        <span id="hero-period" class="muted"></span>
+      </figcaption>
+    </figure>
+  </div>
+</header>
+
+<main>
+  <section id="how" class="section">
+    <h2 data-i18n="how.title">How it works</h2>
+    <ol class="steps">
+      <li><b data-i18n="how.1.t">Read the trend</b><span data-i18n="how.1.d">500 closed 15-min candles, Heikin-Ashi EMA bands with a slope filter and 1h confirmation.</span></li>
+      <li><b data-i18n="how.2.t">Enter protected</b><span data-i18n="how.2.d">Each entry carries a native KiloEx stop at 1%, so the exit lives on chain, not on the server.</span></li>
+      <li><b data-i18n="how.3.t">Flip safely</b><span data-i18n="how.3.d">On an opposite signal it closes, verifies the payout on chain, cancels the old stop, re-checks the signal and only then opens the other side.</span></li>
+      <li><b data-i18n="how.4.t">Report everything</b><span data-i18n="how.4.d">A daily page in three languages shows trades, signals, unrealized P&amp;L, fees and gas, with a one-click refresh.</span></li>
+    </ol>
+  </section>
+
+  <section class="section">
+    <h2 data-i18n="feat.title">Built to be trusted</h2>
+    <div class="features">
+      <div class="feat"><b data-i18n="feat.1.t">Native stop on every entry</b><span data-i18n="feat.1.d">The stop order is created in the same transaction as the entry.</span></div>
+      <div class="feat"><b data-i18n="feat.2.t">Verified settlement</b><span data-i18n="feat.2.d">A close only counts with a single USDT payout proven by the receipt; otherwise no P&amp;L is shown.</span></div>
+      <div class="feat"><b data-i18n="feat.3.t">Automatic gas</b><span data-i18n="feat.3.d">While flat, it tops up BNB from USDT with exact approvals and an oracle price check.</span></div>
+      <div class="feat"><b data-i18n="feat.4.t">Grows with the account</b><span data-i18n="feat.4.d">Optional dynamic margin: a share of free USDT per entry, never below your minimum.</span></div>
+      <div class="feat"><b data-i18n="feat.5.t">Transparent costs</b><span data-i18n="feat.5.d">Opening fees and on-chain gas are recorded per transaction and summed per week.</span></div>
+      <div class="feat"><b data-i18n="feat.6.t">Keys stay local</b><span data-i18n="feat.6.d">Encrypted keystore via systemd credentials; no LLM, no browser, no third-party wallet service.</span></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="card disclaimer">
+      <h3 data-i18n="disc.title">Know the risks</h3>
+      <p id="disc-body"></p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>PerpBNBBot</span> · <a href="https://github.com/ramonck/PerpBNBBot">github.com/ramonck/PerpBNBBot</a>
+  · <span data-i18n="foot.risk">Trading perpetuals can lose your margin. Not financial advice.</span>
+</footer>
+</body>
+</html>
