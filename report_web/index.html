@@ -7,6 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <title>perpbnbbot · relatório diário</title>
 <link rel="stylesheet" href="style.css">
+<script src="i18n.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -14,63 +15,77 @@
   <header>
     <div>
       <h1>perpbnbbot · KiloEx BNB/USD</h1>
-      <h2 id="title">Carregando…</h2>
+      <h2 id="title" data-i18n="loading">Carregando…</h2>
       <div class="sub" id="generated"></div>
     </div>
-    <nav class="nav">
-      <a id="prev" href="#">‹ Anterior</a>
-      <a id="today" href="#">Hoje</a>
-      <a id="next" href="#">Próximo ›</a>
-    </nav>
+    <div class="controls">
+      <div class="lang" role="group" aria-label="Idioma / Language / Idioma">
+        <button type="button" data-lang="pt">PT</button><button type="button" data-lang="en">EN</button><button type="button" data-lang="es">ES</button>
+      </div>
+      <nav class="nav">
+        <button type="button" id="refresh" class="refresh" data-i18n="refresh">Atualizar agora</button>
+        <a id="prev" href="#" data-i18n="nav.prev">‹ Anterior</a>
+        <a id="today" href="#" data-i18n="nav.today">Hoje</a>
+        <a id="next" href="#" data-i18n="nav.next">Próximo ›</a>
+      </nav>
+      <div class="sub refresh-msg" id="refresh-msg" role="status" aria-live="polite"></div>
+    </div>
   </header>
   <p class="notes warn" id="note" hidden></p>
   <section class="tiles" id="tiles"></section>
-  <div class="card" id="now" hidden><h3>Agora</h3><div id="now-body"></div></div>
+  <section class="manual" id="manual" hidden>
+    <h3 data-i18n="manual.title">Operação manual</h3>
+    <p class="sub" data-i18n="manual.help">Os botões seguem a direção da EMA. O bot envia a ordem no próximo ciclo; o stop nativo de 1% continua valendo.</p>
+    <div class="manual-row">
+      <label><span data-i18n="manual.key">Senha de controle</span>
+        <input type="password" id="manual-key" autocomplete="off" spellcheck="false"></label>
+      <button type="button" id="manual-open" class="manual-btn"></button>
+      <button type="button" id="manual-close" class="manual-btn close" data-i18n="manual.close">Fechar posição</button>
+    </div>
+    <div class="sub" id="manual-msg" role="status" aria-live="polite"></div>
+  </section>
+  <div class="card" id="now" hidden><h3 data-i18n="card.now">Agora</h3><div id="now-body"></div></div>
   <div class="card">
-    <h3>Preço e sinal EMA (velas de 15 min)</h3>
+    <h3 data-i18n="card.price">Preço e sinal EMA (velas de 15 min)</h3>
     <div class="chart-wrap" id="price"></div>
     <div class="legend">
-      <span><i class="sw long"></i>EMA LONG</span>
-      <span><i class="sw short"></i>EMA SHORT</span>
-      <span><i class="ln"></i>Preço BNB (fechamento 15 min)</span>
-      <span><b class="tri long">▲</b><b class="tri short">▼</b> abertura LONG / SHORT</span>
-      <span><b class="dot">●</b> fechamento</span>
+      <span><i class="sw long"></i><span data-i18n="legend.long">EMA LONG</span></span>
+      <span><i class="sw short"></i><span data-i18n="legend.short">EMA SHORT</span></span>
+      <span><i class="ln"></i><span data-i18n="legend.price">Preço BNB (fechamento 15 min)</span></span>
+      <span><b class="tri long">▲</b><b class="tri short">▼</b> <span data-i18n="legend.opens">abertura LONG / SHORT</span></span>
+      <span><b class="dot">●</b> <span data-i18n="legend.close">fechamento</span></span>
     </div>
   </div>
-  <div class="card"><h3>Linha do tempo</h3><div id="timeline"></div></div>
+  <div class="card"><h3 data-i18n="card.timeline">Linha do tempo</h3><div id="timeline"></div></div>
   <div class="card">
-    <h3>Resultado realizado por dia <span class="hint">(clique numa barra para abrir o dia)</span></h3>
+    <h3><span data-i18n="card.bars">Resultado realizado por dia</span> <span class="hint" data-i18n="card.bars.hint">(clique numa barra para abrir o dia)</span></h3>
     <div class="chart-wrap" id="bars"></div>
   </div>
   <div class="card days">
-    <h3>Custos por semana <span class="hint">(segunda a domingo)</span></h3>
+    <h3><span data-i18n="card.weeks">Custos por semana</span> <span class="hint" data-i18n="card.weeks.hint">(segunda a domingo)</span></h3>
     <div class="scroll">
     <table>
-      <thead><tr><th>Semana</th><th class="n">Resultado realizado (USDT)</th><th class="n">Taxas de abertura (USDT)</th>
-        <th class="n">Gas + execução</th><th class="n">Custo de rede (USD)</th><th class="n">Top-ups</th>
-        <th class="n">Resultado após rede</th></tr></thead>
+      <thead><tr><th data-i18n="th.week">Semana</th><th class="n" data-i18n="th.realized">Resultado realizado (USDT)</th>
+        <th class="n" data-i18n="th.fees">Taxas de abertura (USDT)</th><th class="n" data-i18n="th.gasexec">Gas + execução</th>
+        <th class="n" data-i18n="th.netusd">Custo de rede (USD)</th><th class="n" data-i18n="th.topups">Top-ups</th>
+        <th class="n" data-i18n="th.after">Resultado após rede</th></tr></thead>
       <tbody id="weeks"></tbody>
     </table>
     </div>
   </div>
   <div class="card days">
-    <h3>Histórico</h3>
+    <h3 data-i18n="card.history">Histórico</h3>
     <div class="scroll">
     <table>
-      <thead><tr><th>Dia</th><th class="n">Resultado (USDT)</th><th class="n">Acumulado</th>
-        <th class="n">Fechamentos</th><th class="n">Rede (USD)</th><th class="n">Top-ups</th><th class="n">Sinais</th><th>EMA no fim</th></tr></thead>
+      <thead><tr><th data-i18n="th.day">Dia</th><th class="n" data-i18n="th.result">Resultado (USDT)</th>
+        <th class="n" data-i18n="th.cum">Acumulado</th><th class="n" data-i18n="th.closes">Fechamentos</th>
+        <th class="n" data-i18n="th.net">Rede (USD)</th><th class="n" data-i18n="th.topups">Top-ups</th>
+        <th class="n" data-i18n="th.signals">Sinais</th><th data-i18n="th.endside">EMA no fim</th></tr></thead>
       <tbody id="history"></tbody>
     </table>
     </div>
   </div>
-  <p class="notes">O resultado realizado é o USDT devolvido menos o USDT pago na abertura, então já desconta as
-    taxas de abertura e fechamento e o funding da KiloEx. Só contam fechamentos com pagamento único verificado na
-    carteira. O custo de rede é o BNB que a carteira pagou em cada transação (gas mais a taxa de execução da
-    KiloEx), convertido pelo preço do BNB na hora, e não está no resultado realizado: por isso a coluna
-    “resultado após rede”. Top-ups trocam USDT por BNB; não são custo, o custo aparece quando o BNB é gasto. O P&L
-    não realizado é estimado pelo preço do oráculo menos as taxas de abertura e de fechamento (igual à de
-    abertura), sem funding. Os sinais EMA são recalculados das velas fechadas de 15 min da Aster com a mesma regra
-    do bot (janela de 500 velas). Os dados são atualizados a cada 30 minutos.</p>
+  <p class="notes" data-i18n="notes"></p>
 </main>
 <div class="tip" id="tip" hidden></div>
 </body>

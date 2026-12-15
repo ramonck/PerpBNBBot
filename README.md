@@ -1,26 +1,30 @@
 # PerpBNBBot
 
-Bot em Python para o perpétuo **BNB/USD na KiloEx**, na **BNB Chain** (chain ID 56). A estratégia define o lado da entrada; com posição aberta, uma EMA oposta confirmada em vela fechada de 15 min fecha a posição e só depois abre o lado oposto. O projeto não usa LLM, navegador nem serviço de carteiras de terceiros.
+🌐 **English** · [Português](README.pt-BR.md) · [Español](README.es.md)
 
-> O modo real assina transações e pode perder a margem. Stop nativo não garante preço de execução nem evita toda liquidação. Comece com a checagem sem assinatura; ela não é um backtest.
+A Python bot for the **BNB/USD perpetual on KiloEx**, on **BNB Chain** (chain ID 56). The strategy picks the entry side; with a position open, an opposite EMA confirmed on a closed 15-min candle closes the position and only then opens the opposite side. The project uses no LLM, no browser and no third-party wallet service.
 
-## Como funciona
+> Live mode signs transactions and can lose the margin. A native stop does not guarantee the fill price and does not prevent every liquidation. Start with the no-signing check; it is not a backtest.
 
-1. **Sinal:** o bot lê 500 candles fechados de BNBUSDT de 15 min na Aster. Converte para Heikin-Ashi e usa bandas EMA de 21 períodos sobre máximas e mínimas, com filtro de inclinação. A confirmação de alta de 1h ajuda a filtrar a troca do viés de baixa para alta; um sinal de reversão recente no sentido oposto pode adiar a entrada.
-2. **Execução:** lê a posição e as ordens na KiloEx. Não abre nova entrada se houver posição, solicitação de mercado pendente identificada ou ordem no livro da carteira. A entrada já solicita o stop nativo. O primeiro ciclo ao iniciar é só de observação; depois, o loop tenta verificar o estado a cada 5 segundos e atualiza o sinal com o candle fechado.
-3. **Proteção:** o stop fica na KiloEx. Se o bot não conseguir verificar o stop registrado, pode enviar um fechamento de proteção. Preserve o estado privado entre reinícios: começar com estado vazio enquanto já existe uma posição **não** é um procedimento seguro de migração. Rode só uma instância por carteira e não use a mesma carteira em outro bot.
-4. **Relatório:** lê o estado local e separa P&L em aberto (estimado) do último fechamento registrado. O P&L aberto não inclui todos os custos; o resultado de fechamento em USDT exclui o gas em BNB. A cópia pública não contém a URL nem o servidor do relatório privado.
+## How it works
 
-| Arquivo | Responsabilidade |
+1. **Signal:** the bot reads 500 closed 15-min BNBUSDT candles from Aster. It converts them to Heikin-Ashi and uses 21-period EMA bands over highs and lows, with a slope filter. A 1h uptrend confirmation helps filter the switch from a bearish to a bullish bias; a recent reversal signal in the opposite direction can defer the entry.
+2. **Execution:** reads the position and orders on KiloEx. It opens no new entry while there is a position, an identified pending market request or an order in the wallet's book. The entry request already includes the native stop. The first cycle after start only observes; after that the loop tries to verify the state every 5 seconds and refreshes the signal on each closed candle.
+3. **Protection:** the stop lives on KiloEx. If the bot cannot verify the recorded stop, it may send a protective close. Keep the private state between restarts: starting with an empty state while a position already exists is **not** a safe migration procedure. Run only one instance per wallet and do not use the same wallet in another bot.
+4. **Report:** reads the local state and separates open (estimated) P&L from the last recorded close. Open P&L does not include every cost; the USDT close result excludes the gas paid in BNB. The public copy contains neither the URL nor the server of the private report.
+
+| File | Responsibility |
 |---|---|
-| `kilo_signals.py` | Regras de entrada e filtros de tendência/reversão |
-| `kilo_chain.py` / `bsc_rpc.py` | Chamadas aos contratos, leituras e transporte RPC |
-| `kilo_bot.py` | Coordenação, checagem de ordens, assinatura local, stops e reconciliação |
-| `kilo_report.py` | Relatório de texto em horário de São Paulo |
+| `kilo_signals.py` | Entry rules and trend/reversal filters |
+| `kilo_chain.py` / `bsc_rpc.py` | Contract calls, reads and RPC transport |
+| `kilo_bot.py` | Coordination, order checks, local signing, stops and reconciliation |
+| `kilo_report.py` | Text report in São Paulo time |
+| `kilo_daily.py` / `report_web/` | Daily data and page (EN, PT, ES) |
+| `report_refresh.py` | Local endpoint behind the "Refresh now" and manual open/close buttons |
 
-## Instalar e checar sem risco de ordem
+## Install and check with no order risk
 
-Requer Python 3.10+.
+Requires Python 3.10+.
 
 ```bash
 git clone https://github.com/ramonck/PerpBNBBot.git
@@ -33,118 +37,184 @@ python -m unittest discover -s tests -v
 umask 077
 mkdir -p state credentials
 export STATE_DIRECTORY="$PWD/state"
-export PERPBNB_WALLET_ADDRESS='SEU_ENDERECO_PUBLICO_0x'
+export PERPBNB_WALLET_ADDRESS='YOUR_PUBLIC_ADDRESS_0x'
 python kilo_bot.py --check
 ```
 
-Substitua o endereço pelo da sua carteira BNB Chain. `--check` consulta a rede, o sinal e a posição, mas não lê a chave nem assina ordens. `PERPBNB_RPC_URL` é opcional; quando definido, use um endpoint HTTPS confiável. Antes do modo real, confira os endereços dos contratos e o produto BNB/USD em fontes oficiais da KiloEx.
+Replace the address with your BNB Chain wallet. `--check` queries the network, the signal and the position, but neither reads the key nor signs orders. `PERPBNB_RPC_URL` is optional; when set, use a trusted HTTPS endpoint. Before live mode, verify the contract addresses and the BNB/USD product against official KiloEx sources.
 
-## Configurar a carteira para modo real
+## Set up the wallet for live mode
 
-Use **uma carteira dedicada**, com USDT na BNB Chain para margem mais taxas e BNB separado para gas e taxas de execução. O bot precisa assinar localmente: ele lê um **keystore Ethereum V3 criptografado** e a senha correspondente, que devem ser provisionados separadamente em `CREDENTIALS_DIRECTORY`:
+Use **a dedicated wallet**, with USDT on BNB Chain for margin plus fees and separate BNB for gas and execution fees. The bot signs locally: it reads an **encrypted Ethereum V3 keystore** and its password, which must be provisioned separately in `CREDENTIALS_DIRECTORY`:
 
-- `wallet-keyfile`: arquivo JSON do keystore da carteira. Crie ou exporte em um dispositivo confiável.
-- `wallet-password`: senha desse keystore, em arquivo privado ou entregue pelo gestor de credenciais do serviço.
+- `wallet-keyfile`: the wallet's keystore JSON file. Create or export it on a trusted device.
+- `wallet-password`: that keystore's password, in a private file or delivered by the service's credential manager.
 
-Os nomes dos arquivos são exatos. Restrinja a pasta ao usuário do bot (permissão `700`) e cada arquivo a `600`. Em produção, guarde-os fora do checkout e prefira um gestor de segredos ou credenciais do systemd. Com acesso a **ambos** os arquivos, é possível assinar pela carteira; eles não protegem contra comprometimento do host. Nunca envie seed, chave privada, senha ou keystore ao GitHub, chat ou logs. O bot confere se o endereço derivado da chave corresponde a `PERPBNB_WALLET_ADDRESS`.
+The file names are exact. Restrict the folder to the bot's user (mode `700`) and each file to `600`. In production keep them outside the checkout and prefer a secrets manager or systemd credentials. Anyone with access to **both** files can sign for the wallet; they do not protect against a compromised host. Never send a seed, private key, password or keystore to GitHub, chat or logs. The bot checks that the address derived from the key matches `PERPBNB_WALLET_ADDRESS`.
 
-Exemplo de inicialização **real**, só depois de verificar a carteira, a rede, o estado e os limites. Os valores ilustram a sintaxe, não são recomendações:
+Example **live** start, only after checking the wallet, network, state and limits. The values show the syntax; they are not recommendations:
 
 ```bash
-export CREDENTIALS_DIRECTORY='/caminho/privado/das/credenciais'
+export CREDENTIALS_DIRECTORY='/private/path/to/credentials'
 python kilo_bot.py --live --margin-usdt 10 --leverage 2 --stop-bps 100 --reserve-bnb 0.005
 ```
 
-`--stop-bps 100` define 1% de distância nominal do preço de referência no momento da solicitação. Sem `--auto-fund-bnb`, o bot não troca BNB por USDT; essa opção é separada e autoriza uma troca inicial se faltar USDT. Sem `--check` ou `--live`, o programa não inicia.
+`--stop-bps 100` sets a nominal 1% distance from the reference price at request time. Without `--auto-fund-bnb` the bot never swaps BNB for USDT; that separate option allows one initial swap if USDT is short. Without `--check` or `--live` the program does not start.
 
-### Recarga automática de gas (`--auto-gas`)
+### Automatic gas top-up (`--auto-gas`)
 
-Com `--auto-gas`, quando a carteira está **sem posição** e sem ordem pendente e o
-saldo de BNB cai abaixo de `--gas-threshold-bnb` (padrão 0,007), o bot troca USDT
-por BNB na PancakeSwap até `--gas-target-bnb` (padrão 0,015; máximo 0,05). Aprova
-só o valor exato, recusa cotação mais de 3% pior que o oráculo, não usa o USDT
-necessário para a próxima entrada, faz no máximo uma recarga por hora e revoga a
-aprovação restante depois. Nunca roda com posição aberta, então não atrasa um
-fechamento. Requer `reserva < limite < alvo`.
+With `--auto-gas`, when the wallet is **flat** with no pending order and the BNB
+balance falls below `--gas-threshold-bnb` (default 0.007), the bot swaps USDT for
+BNB on PancakeSwap up to `--gas-target-bnb` (default 0.015; maximum 0.05). It
+approves only the exact amount, refuses a quote more than 3% worse than the oracle,
+never uses the USDT needed for the next entry, tops up at most once an hour and
+revokes any leftover approval afterwards. It never runs with a position open, so it
+never delays a close. Requires `reserve < threshold < target`.
 
-### Página diária (`kilo_daily.py` + `report_web/`)
+### Daily page (`kilo_daily.py` + `report_web/`)
 
-A página em `report_web/` é estática (HTML, CSS e JS, sem dependências externas) e lê
-`summary.json` e `day/AAAA-MM-DD.json`. O `kilo_daily.py` grava esses arquivos; rode-o
-junto com o relatório de texto (por exemplo a cada 30 min):
+The page in `report_web/` is static (HTML, CSS and JS, no external dependencies) and
+reads `summary.json` and `day/YYYY-MM-DD.json`. `kilo_daily.py` writes those files; run
+it together with the text report (for example every 30 min):
 
 ```bash
 python kilo_daily.py --status "$STATE_DIRECTORY/kilo-status.json" \
     --state "$STATE_DIRECTORY/kilo-state.json" --archive daily-archive --out report_web
 ```
 
-Por dia (horário de São Paulo) ela mostra operações, sinais EMA, top-ups de gas e
-resultado realizado, com navegação entre os dias. Os sinais são recalculados das velas
-fechadas de 15 min com a mesma regra do bot (janela de 500 velas) e guardados no arquivo
-de `--archive`; a primeira execução preenche 7 dias, as seguintes só calculam as velas
-novas. Só os arquivos de hoje e de ontem são regravados (todos, uma vez, quando
-`DAY_FORMAT` muda).
+For each day (São Paulo time) it shows trades, EMA signals, gas top-ups and the
+realized result, with navigation between days. Signals are recomputed from the closed
+15-min candles with the bot's own rule (500-candle window) and kept in the `--archive`
+file; the first run backfills 7 days, later runs only compute new candles. Only
+today's and yesterday's files are rewritten (all of them, once, when `DAY_FORMAT`
+changes).
 
-Custos ficam visíveis: o P&L não realizado da posição aberta (pelo preço do oráculo, menos
-as taxas de abertura e de fechamento estimadas), a taxa de abertura de cada entrada e o
-custo de rede em BNB (gas mais a taxa de execução da KiloEx), por dia e numa tabela semanal
-com o resultado após rede. O bot grava o custo de cada transação que envia em
-`kilo-state.json` (`costs`); aberturas e top-ups mais antigos são consultados uma vez na
-rede (com o RPC oficial da BNB Chain como alternativa) e guardados em `costs.json` no
-`--archive`. Dias sem esse registro completo aparecem como "custos parciais".
+Costs are visible: the open position's unrealized P&L (from the oracle price, minus the
+estimated opening and closing fees), each entry's opening fee and the network cost in BNB
+(gas plus the KiloEx execution fee), per day and in a weekly table with the result after
+network costs. The bot records the cost of every transaction it sends in
+`kilo-state.json` (`costs`); older openings and top-ups are looked up once on chain (with
+BNB Chain's official RPC as a fallback) and cached in `costs.json` in the `--archive`.
+Days without that full record show as "partial costs".
 
-Para gerar o relatório privado local:
+The page has a language switch (English, Portuguese and Spanish; the choice is saved in
+the browser) and a **Refresh now** button. The button sends `POST refresh`, which nginx
+forwards to `report_refresh.py`: a process with no secrets that listens on loopback only,
+accepts one request a minute and refuses requests started from another site. It only
+writes a request file; a systemd `.path` unit sees the file and runs the same job as the
+timer.
+
+```bash
+python report_refresh.py --port 8791 --request-file /run/predbot-refresh/request
+```
+
+#### Manual open/close and the control password
+
+The page also has a **Manual trading** panel with two buttons: **Open** (in the current EMA
+direction, only while flat) and **Close position** (only while a position is open). They
+trade real money, so the secret page address is not enough: each command also needs a
+**control password**, which only the server knows.
+
+How a command flows: the page sends `POST control` with the password in the `X-Control-Key`
+header; `report_refresh.py` checks it (constant-time compare) and writes a small command
+file; the bot reads that file on its next loop (every 5 seconds) and applies its usual
+checks. A manual open uses the normal margin rule and opens with the 1% native stop. After
+a manual close the bot does **not** reverse; it waits for the next EMA flip, so the profit
+you took stays taken.
+
+Safety limits:
+
+- 5 wrong passwords lock the buttons for 15 minutes;
+- at most one command every 15 seconds;
+- a command older than 2 minutes is ignored, and each command runs only once;
+- requests started from another site are refused;
+- the browser asks for confirmation and never stores the password.
+
+**Create the password** (once, on the server, as root):
+
+```bash
+umask 077
+python3 -c "import secrets; print(secrets.token_urlsafe(18))" > /etc/predbot/control-key
+```
+
+**Read it** when you need it (keep it in a password manager):
+
+```bash
+ssh root@<your-server> cat /etc/predbot/control-key
+```
+
+**Turn it on.** The endpoint gets the password as a systemd credential, and the bot reads
+commands from the same file the endpoint writes:
+
+```ini
+# /etc/systemd/system/predbot-refresh.service  ([Service] section)
+LoadCredential=control-key:/etc/predbot/control-key
+ExecStart=/usr/bin/python3 /opt/predbot/report_refresh.py --port 8791 \
+  --request-file /run/predbot-refresh/request \
+  --control-file /run/predbot-refresh/control.json \
+  --control-key-file ${CREDENTIALS_DIRECTORY}/control-key
+```
+
+Add `--manual-command-file /run/predbot-refresh/control.json` to the bot's `ExecStart`, and
+give nginx a `location = /report/<token>/control` block that is a copy of the `refresh` one
+(POST only, `proxy_pass http://127.0.0.1:8791/control`, forwarding `Sec-Fetch-Site`).
+Then run `systemctl daemon-reload`, restart `predbot-refresh` and `predbot`, and reload nginx.
+
+**Change the password:** write a new value to `/etc/predbot/control-key` and run
+`systemctl restart predbot-refresh`. **Turn the buttons off:** remove the two `--control-*`
+options (or `--manual-command-file` from the bot) and restart; the endpoint then answers 404
+and the panel's commands do nothing.
+
+To build the private local report:
 
 ```bash
 mkdir -p reports
 python kilo_report.py "$STATE_DIRECTORY/kilo-status.json" reports/status.txt
 ```
 
-### Histórico KiloEx e reversão da EMA
+### KiloEx history and EMA reversal
 
-O relatório separa posição aberta, carteira sem posição e fechamento confirmado.
-O histórico do bot registra TX, horário, motivo do fechamento, crédito em USDT
-e P&L realizado quando o débito de abertura e o crédito estão verificados.
-O crédito de saída inclui o colateral devolvido e não é lucro. O P&L em USDT
-não desconta o gas pago separadamente em BNB. O histórico é dos trades que o
-bot acompanhou, não uma importação de todos os trades da carteira.
+The report separates an open position, a flat wallet and a confirmed close. The bot's
+history records the TX, time, close reason, USDT credit and realized P&L when the
+opening debit and the credit are verified. The exit credit includes the returned
+collateral and is not profit. USDT P&L does not subtract the gas paid separately in
+BNB. The history covers the trades the bot followed, not an import of every trade in
+the wallet.
 
-O bot reconhece os eventos de saída de stop nativo legados e V3. O modo
-`--history-check` lê o recibo de um stop ainda não conciliado sem carregar
-a chave, editar o estado ou enviar transações.
+The bot recognizes both legacy and V3 native-stop exit events. `--history-check` mode
+reads the receipt of a stop not yet reconciled without loading the key, editing the
+state or sending transactions.
 
-Cada trade aparece como **OPEN**, **CLOSED** ou **CLOSE UNVERIFIED**. Só é
-CLOSED quando há recibo de liquidação com um único crédito em USDT e o débito
-de abertura conhecido; então o relatório mostra horário, motivo, hash da TX,
-colateral devolvido (inclui o resultado) e P&L realizado antes do gas em BNB.
-Sem recibo ou crédito verificável, fica CLOSE UNVERIFIED e nenhum P&L é exibido
-(nunca zero).
+Each trade shows as **OPEN**, **CLOSED** or **CLOSE UNVERIFIED**. It is CLOSED only
+when there is a settlement receipt with a single USDT credit and a known opening debit;
+the report then shows the time, reason, TX hash, returned collateral (including the
+result) and realized P&L before BNB gas. Without a verifiable receipt or credit it
+stays CLOSE UNVERIFIED and no P&L is shown (never zero).
 
-### Reversão da EMA
+### EMA reversal
 
-Com posição aberta, se o sinal EMA da última vela **fechada** de 15 min for o
-lado oposto, o bot grava a intenção de reversão no estado e pede o fechamento.
-A entrada oposta só sai depois de: recibo de liquidação confirmado com crédito
-único, carteira sem posição BNB, nenhuma solicitação pendente na KiloEx,
-nenhuma ordem no livro (stop nativo antigo cancelado) e nova checagem do sinal.
-Se o sinal voltar, a reversão é cancelada; se a entrada estiver adiada pelo
-filtro de reversão, ela espera. Cada vela fechada só pode gerar uma entrada,
-e o pedido gravado antes do envio impede entrada dupla após reinício.
+With a position open, if the EMA signal of the last **closed** 15-min candle is the
+opposite side, the bot records the reversal intent in its state and requests the close.
+The opposite entry is only sent after: a confirmed settlement receipt with a single
+credit, a wallet with no BNB position, no pending KiloEx request, no order in the book
+(old native stop cancelled) and a fresh signal check. If the signal flips back the
+reversal is cancelled; if the entry is deferred by the reversal filter, it waits. Each
+closed candle can produce only one entry, and the request saved before sending prevents
+a double entry after a restart.
 
-### Margem
+### Margin
 
-A margem padrão para **novas** posições é 10 USDT; posições, ordens, stops e
-alavancagem existentes não são alterados (o fechamento usa a margem da própria
-posição). A documentação da KiloEx indica margem mínima de abertura de 20 USDT,
-variando com a alavancagem, e não há leitura on-chain conhecida desse mínimo.
-Por isso, abaixo de 20 USDT o bot **não** aumenta a margem: ele pausa novas
-entradas (e mantém a posição em vez de fazer meia reversão) e mostra o motivo no
-relatório. Para tentar mesmo assim, depois de confirmar o mínimo por conta
-própria, use `--allow-below-documented-min-margin`.
+The default margin for **new** positions is 10 USDT; existing positions, orders, stops
+and leverage are not changed (a close uses the position's own margin). KiloEx's
+documentation gives a minimum opening margin of 20 USDT, varying with leverage, and
+there is no known on-chain read of that minimum. So below 20 USDT the bot does **not**
+raise the margin: it pauses new entries (and keeps the position instead of half
+reversing) and shows the reason in the report. To try anyway, after confirming the
+minimum yourself, use `--allow-below-documented-min-margin`.
 
-Com `--margin-pct N` (0 a 90; padrão 0, desligado) cada **nova** entrada usa N% do
-USDT livre na carteira no momento da entrada, arredondado para baixo em centavos e
-nunca abaixo de `--margin-usdt`. Exemplo com `--margin-usdt 10 --margin-pct 40`:
-com 16,40 USDT livres a margem é 10; com 50 USDT, 20. A alavancagem não muda; o
-que cresce ou encolhe com o saldo é o tamanho da posição. A posição aberta nunca é
-alterada, e o top-up de gas só reserva o USDT da margem mínima.
+With `--margin-pct N` (0 to 90; default 0, off) each **new** entry uses N% of the free
+USDT in the wallet at entry time, rounded down to cents and never below
+`--margin-usdt`. Example with `--margin-usdt 10 --margin-pct 40`: with 16.40 USDT free
+the margin is 10; with 50 USDT, 20. Leverage does not change; what grows or shrinks
+with the balance is the position size. The open position is never changed, and the gas
+top-up only reserves the USDT for the minimum margin.
