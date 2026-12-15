@@ -127,6 +127,7 @@ class DailyDataTests(unittest.TestCase):
             kilo_daily.build(STATUS, dict(history=HISTORY), self.archive, self.out, now=NOW)
         self.assertEqual(json.loads((self.archive / 'signals.json').read_text()), before)
         self.assertIn('offline', self.read('summary.json')['note'])
+        self.assertEqual(self.read('summary.json')['notes'], [dict(code='signals', detail='offline')])
 
     def test_network_costs_fees_and_weeks(self):
         tracked = [dict(time='2026-12-14T14:07:09+00:00', tx='0xo2', step='open', ok=True,

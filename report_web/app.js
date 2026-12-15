@@ -3,25 +3,13 @@
 // Data is only ever inserted as text (textContent / SVG attributes), never as HTML.
 
 const SVGNS = 'http://www.w3.org/2000/svg';
-const WEEKDAYS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
-const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto',
-  'setembro', 'outubro', 'novembro', 'dezembro'];
 const SIDE = { '1': 'LONG', '-1': 'SHORT' };
-const ACTIONS = {
-  'AL': 'abrir LONG', 'AS': 'abrir SHORT', 'FS / AL': 'fechar SHORT e abrir LONG',
-  'FL / AS': 'fechar LONG e abrir SHORT', 'FS': 'fechar SHORT (entrada LONG adiada)',
-  'FL': 'fechar LONG (entrada SHORT adiada)',
-};
-const STEPS = {
-  'open': 'Ordem de abertura', 'close': 'Ordem de fechamento enviada', 'cancel_stop': 'Cancelamento do stop nativo',
-  'gas_approve': 'Aprovação de USDT para o top-up', 'gas_swap': 'Top-up de gas', 'revoke_gas_allowance': 'Revogação da aprovação',
-  'approve': 'Aprovação de USDT', 'swap': 'Troca BNB → USDT',
-};
 const TZ = 'America/Sao_Paulo';
-// " · rede 0,00012 BNB (≈ 0,05 USD)" for an event whose on-chain cost is known.
+const loc = () => LOCALES[LANG];
+// " · network 0.00012 BNB (≈ 0.05 USD)" for an event whose on-chain cost is known.
 function network(e) {
   if (e.net_bnb === null || e.net_bnb === undefined) return '';
-  return ` · rede ${num(e.net_bnb, 5)} BNB` + (e.net_usd ? ` (≈ ${num(e.net_usd)} USD)` : '');
+  return t('tl.network', { bnb: num(e.net_bnb, 5) }) + (e.net_usd ? t('tl.network.usd', { v: num(e.net_usd) }) : '');
 }
 const $ = (id) => document.getElementById(id);
 let summary = null;
@@ -45,12 +33,12 @@ function svg(tag, attrs = {}) {
 }
 function num(value, places = 2, sign = false) {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
-  const text = Math.abs(value).toLocaleString('pt-BR', { minimumFractionDigits: places, maximumFractionDigits: places });
+  const text = Math.abs(value).toLocaleString(loc(), { minimumFractionDigits: places, maximumFractionDigits: places });
   if (sign) return (value > 0 ? '+' : value < 0 ? '−' : '') + text;
   return (value < 0 ? '−' : '') + text;
 }
 const tone = (v) => (v > 0 ? 'pos' : v < 0 ? 'neg' : 'flat');
-const hm = (date) => date.toLocaleTimeString('pt-BR', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+const hm = (date) => date.toLocaleTimeString(loc(), { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
 // A São Paulo calendar day as a [start, end) pair of epoch ms (no DST in Brazil since 2019: UTC−3).
 function dayRange(day) {
   const start = Date.parse(`${day}T00:00:00-03:00`);
@@ -58,10 +46,11 @@ function dayRange(day) {
 }
 function dayTitle(day) {
   const [y, m, d] = day.split('-').map(Number);
-  const wd = new Date(Date.UTC(y, m - 1, d, 12)).getUTCDay();
-  return `${WEEKDAYS[wd]}, ${d} de ${MONTHS[m - 1]} de ${y}`;
+  return new Date(Date.UTC(y, m - 1, d, 12)).toLocaleDateString(loc(),
+    { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 }
-const short = (day) => `${day.slice(8, 10)}/${day.slice(5, 7)}`;
+const short = (day) => (LANG === 'en' ? `${day.slice(5, 7)}/${day.slice(8, 10)}` : `${day.slice(8, 10)}/${day.slice(5, 7)}`);
+const full = (day) => `${short(day)}/${day.slice(0, 4)}`;
 function txLink(tx) {
   if (!tx || !/^0x[0-9a-fA-F]{64}$/.test(tx)) return null;
   return el('a', { class: 'tx', href: `https://bscscan.com/tx/${tx}`, rel: 'noreferrer', target: '_blank' }, tx.slice(0, 10) + '…');
@@ -96,35 +85,35 @@ function renderTiles(row, isToday) {
   const p = isToday && now ? now.position : null;
   if (isToday && now) {
     if (p) {
-      box.append(tile('Posição aberta agora', p.long ? 'LONG' : 'SHORT', `${num(p.margin)} USDT · ${p.leverage}x`,
-        `entrada ${num(p.entry)} · agora ${num(now.price)}` + (now.stop ? ` · stop ${num(now.stop)}` : ''),
+      box.append(tile(t('tile.pos'), p.long ? 'LONG' : 'SHORT', `${num(p.margin)} USDT · ${p.leverage}x`,
+        t('tile.pos.d', { entry: num(p.entry), now: num(now.price) }) + (now.stop ? t('tile.pos.stop', { stop: num(now.stop) }) : ''),
         p.long ? 'long-t' : 'short-t'));
       const shown = now.estimate ?? now.unrealized;
-      const detail = [`pelo preço: ${num(now.unrealized, 2, true)} USDT (${num(100 * now.unrealized / p.margin, 1, true)}% da margem)`];
+      const detail = [t('tile.unreal.price', { v: num(now.unrealized, 2, true), pct: num(100 * now.unrealized / p.margin, 1, true) })];
       if (now.estimate !== null && now.estimate !== undefined) {
-        detail.push(el('br'), `menos taxas de abertura e fechamento: −${num(2 * now.open_fee)} USDT`);
+        detail.push(el('br'), t('tile.unreal.fees', { v: num(2 * now.open_fee) }));
       }
-      box.append(tile('P&L não realizado (estimado)', num(shown, 2, true), 'USDT', detail, tone(shown)));
+      box.append(tile(t('tile.unreal'), num(shown, 2, true), 'USDT', detail, tone(shown)));
     } else {
-      box.append(tile('Posição aberta agora', 'Nenhuma', '', 'carteira sem posição BNB na KiloEx'));
+      box.append(tile(t('tile.pos'), t('tile.pos.none'), '', t('tile.pos.none.d')));
     }
   }
-  const closes = `${row.closes} fechamento(s) verificado(s)` + (row.unverified ? ` · ${row.unverified} não verificado(s)` : '');
+  const closes = t('tile.closes', { n: row.closes }) + (row.unverified ? t('tile.unverified', { n: row.unverified }) : '');
   const open = p ? (now.estimate ?? now.unrealized) : null;
-  const costDetail = [`${num(row.net_bnb, 5)} BNB em ${row.txs} transação(ões)`];
-  if (row.fees) costDetail.push(el('br'), `taxas de abertura: ${num(row.fees)} USDT (já no resultado)`);
-  if (row.gas) costDetail.push(el('br'), `${row.gas} top-up(s): ${num(row.gas_usdt)} USDT → BNB`);
-  if (row.costs_partial) costDetail.push(el('br'), 'parcial: antes do registro completo de custos');
+  const costDetail = [t('tile.cost.d', { bnb: num(row.net_bnb, 5), n: row.txs })];
+  if (row.fees) costDetail.push(el('br'), t('tile.cost.fees', { v: num(row.fees) }));
+  if (row.gas) costDetail.push(el('br'), t('tile.cost.topups', { n: row.gas, v: num(row.gas_usdt) }));
+  if (row.costs_partial) costDetail.push(el('br'), t('tile.cost.partial'));
   box.append(
-    tile('Resultado realizado no dia', num(row.pnl, 2, true), 'USDT', closes, tone(row.pnl)),
-    tile('Acumulado até este dia', num(row.cumulative, 2, true), 'USDT',
-      open === null ? 'soma dos fechamentos verificados'
-        : ['soma dos fechamentos verificados', el('br'), 'com a posição aberta: ',
+    tile(t('tile.day'), num(row.pnl, 2, true), 'USDT', closes, tone(row.pnl)),
+    tile(t('tile.cum'), num(row.cumulative, 2, true), 'USDT',
+      open === null ? t('tile.cum.d')
+        : [t('tile.cum.d'), el('br'), t('tile.cum.open'),
           el('span', { class: tone(row.cumulative + open) }, `${num(row.cumulative + open, 2, true)} USDT`)],
       tone(row.cumulative)),
-    tile('Custo de rede no dia', row.net_usd ? `−${num(row.net_usd)}` : num(0), 'USD', costDetail),
-    tile('Sinais EMA', String(row.flips), '',
-      row.has_signals ? `lado no fim do dia: ${SIDE[row.end_side] || '—'}` : 'sem sinais arquivados'));
+    tile(t('tile.cost'), row.net_usd ? `−${num(row.net_usd)}` : num(0), 'USD', costDetail),
+    tile(t('tile.signals'), String(row.flips), '',
+      row.has_signals ? t('tile.signals.end', { side: SIDE[row.end_side] || '—' }) : t('tile.signals.none')));
 }
 
 function renderNow(isToday) {
@@ -132,16 +121,17 @@ function renderNow(isToday) {
   const now = summary.now;
   card.hidden = !(isToday && now);
   if (card.hidden) return;
-  const parts = [el('b', {}, now.phase || ''), `Saldo USDT: ${num(now.usdt)}`, `EMA agora: ${SIDE[now.trend] || '—'}`,
+  const parts = [el('b', {}, tmap('phases', now.phase)), t('now.usdt', { v: num(now.usdt) }),
+    t('now.ema', { side: SIDE[now.trend] || '—' }),
     now.margin_pct
-      ? `Margem: ${num(now.margin_pct, 0)}% do USDT livre, mínimo ${num(now.margin)} USDT · ${now.leverage}x`
-        + (now.next_margin ? ` · próxima entrada: ${num(now.next_margin)} USDT` : '')
-      : `Configuração: ${num(now.margin)} USDT · ${now.leverage}x`];
-  if (now.error) parts.push(el('span', { class: 'neg' }, `Atenção: ${now.error}`));
-  if (now.updated) parts.push(`Atualizado pelo bot às ${hm(new Date(now.updated))}`);
+      ? t('now.dyn', { pct: num(now.margin_pct, 0), min: num(now.margin), lev: now.leverage })
+        + (now.next_margin ? t('now.next', { v: num(now.next_margin) }) : '')
+      : t('now.fixed', { v: num(now.margin), lev: now.leverage })];
+  if (now.error) parts.push(el('span', { class: 'neg' }, t('now.error', { v: now.error })));
+  if (now.updated) parts.push(t('now.updated', { t: hm(new Date(now.updated)) }));
   const body = $('now-body');
   body.replaceChildren();
-  parts.forEach((p, i) => { if (i) body.append(' · '); body.append(p); });
+  parts.forEach((part, i) => { if (i) body.append(' · '); body.append(part); });
 }
 
 // ---------- price chart ----------
@@ -150,7 +140,7 @@ function renderPrice(day, data) {
   wrap.replaceChildren();
   const candles = data.candles || [];
   if (candles.length < 2) {
-    wrap.append(el('p', { class: 'empty' }, 'Sem velas de 15 min arquivadas para este dia.'));
+    wrap.append(el('p', { class: 'empty' }, t('chart.empty')));
     return;
   }
   const [start, end] = dayRange(day);
@@ -164,7 +154,7 @@ function renderPrice(day, data) {
   const y = (p) => T + ((hi - p) / (hi - lo)) * (H - T - B);
   const step = (W - L - R) / 96;
   const root = svg('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img',
-    'aria-label': 'Preço BNB em velas de 15 minutos com o lado do sinal EMA' });
+    'aria-label': t('chart.aria') });
   // EMA side bands: merge consecutive candles with the same side
   let run = null;
   const flush = () => {
@@ -193,15 +183,15 @@ function renderPrice(day, data) {
     d: candles.map((c, i) => `${i ? 'L' : 'M'}${x(c.t).toFixed(1)},${y(c.close).toFixed(1)}`).join(' ') }));
   // trade markers
   for (const e of marks) {
-    const t = Date.parse(e.t), px = x(t), py = y(e.price);
+    const at = Date.parse(e.t), px = x(at), py = y(e.price);
     let node, text;
     if (e.kind === 'open') {
       const pts = e.long ? [[px, py - 8], [px - 7, py + 5], [px + 7, py + 5]] : [[px, py + 8], [px - 7, py - 5], [px + 7, py - 5]];
       node = svg('polygon', { class: `mark ${e.long ? 'long' : 'short'}`, points: pts.map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' ') });
-      text = `${hm(new Date(t))} · abriu ${e.long ? 'LONG' : 'SHORT'} a ${num(e.price)}`;
+      text = t('chart.opened', { t: hm(new Date(at)), side: e.long ? 'LONG' : 'SHORT', p: num(e.price) });
     } else {
       node = svg('circle', { class: `mark close ${tone(e.pnl)}`, cx: px.toFixed(1), cy: py.toFixed(1), r: 6 });
-      text = `${hm(new Date(t))} · fechou a ${num(e.price)} · ${e.reason || ''}` + (e.verified ? ` · ${num(e.pnl, 2, true)} USDT` : '');
+      text = t('chart.closed', { t: hm(new Date(at)), p: num(e.price), reason: tmap('reasons', e.reason) }) + (e.verified ? ` · ${num(e.pnl, 2, true)} USDT` : '');
     }
     node.addEventListener('mousemove', (ev) => { ev.stopPropagation(); showTip(text, ev); });
     node.addEventListener('mouseleave', hideTip);
@@ -215,14 +205,14 @@ function renderPrice(day, data) {
   root.addEventListener('mousemove', (ev) => {
     const box = root.getBoundingClientRect();
     const mx = ((ev.clientX - box.left) / box.width) * W;
-    const t = start + ((mx - L) / (W - L - R)) * (end - start);
+    const at = start + ((mx - L) / (W - L - R)) * (end - start);
     let best = candles[0];
-    for (const c of candles) if (Math.abs(c.t - t) < Math.abs(best.t - t)) best = c;
+    for (const c of candles) if (Math.abs(c.t - at) < Math.abs(best.t - at)) best = c;
     cross.setAttribute('x1', x(best.t)); cross.setAttribute('x2', x(best.t));
     cursor.setAttribute('cx', x(best.t)); cursor.setAttribute('cy', y(best.close));
     cross.setAttribute('visibility', 'visible'); cursor.setAttribute('visibility', 'visible');
-    showTip(`${hm(new Date(best.t))} · fechamento ${num(best.close)} · EMA ${SIDE[best.side] || '—'}`
-      + (best.action ? ` · sinal: ${ACTIONS[best.action] || best.action}` : ''), ev);
+    showTip(t('chart.hover', { t: hm(new Date(best.t)), p: num(best.close), side: SIDE[best.side] || '—' })
+      + (best.action ? t('chart.signal', { a: tmap('actions', best.action) }) : ''), ev);
   });
   root.addEventListener('mouseleave', () => {
     cross.setAttribute('visibility', 'hidden'); cursor.setAttribute('visibility', 'hidden'); hideTip();
@@ -238,42 +228,42 @@ function renderTimeline(data) {
   for (const c of data.candles || []) {
     if (!c.action) continue;
     const cls = c.action.includes('AL') ? 'long' : c.action.includes('AS') ? 'short' : '';
-    rows.push([c.t, [el('span', { class: `chip ${cls}` }, 'Sinal EMA')],
-      [`Vela de 15 min fechou: ${ACTIONS[c.action] || c.action} (preço ${num(c.close)})`
-        + (c.allow === false ? ' · entrada adiada pelo filtro de reversão' : '')], null]);
+    rows.push([c.t, [el('span', { class: `chip ${cls}` }, t('tl.signal'))],
+      [t('tl.signal.d', { a: tmap('actions', c.action), p: num(c.close) })
+        + (c.allow === false ? t('tl.deferred') : '')], null]);
   }
   for (const e of data.events || []) {
-    const t = Date.parse(e.t);
+    const at = Date.parse(e.t);
     if (e.kind === 'open') {
-      rows.push([t, [el('span', { class: `chip ${e.long ? 'long' : 'short'}` }, e.long ? 'LONG' : 'SHORT'), el('span', { class: 'chip' }, 'Abertura')],
-        [`Margem ${num(e.margin)} USDT · ${e.leverage}x · entrada ${num(e.price)}`
-          + (e.fee !== null && e.fee !== undefined ? ` · taxa ${num(e.fee)} USDT` : '') + network(e), txLink(e.tx)], null]);
+      rows.push([at, [el('span', { class: `chip ${e.long ? 'long' : 'short'}` }, e.long ? 'LONG' : 'SHORT'), el('span', { class: 'chip' }, t('tl.open'))],
+        [t('tl.open.d', { m: num(e.margin), lev: e.leverage, p: num(e.price) })
+          + (e.fee !== null && e.fee !== undefined ? t('tl.fee', { v: num(e.fee) }) : '') + network(e), txLink(e.tx)], null]);
     } else if (e.kind === 'close') {
-      let text = e.reason || 'Fechamento';
-      if (e.price) text += ` · saída ${num(e.price)}`;
-      text += e.verified ? ` · devolvido ${num(e.credit)} USDT` : ' · pagamento não verificado';
-      rows.push([t, [el('span', { class: 'chip' }, 'Fechamento')], [text, txLink(e.tx)],
+      let text = tmap('reasons', e.reason) || t('tl.close');
+      if (e.price) text += t('tl.exit', { p: num(e.price) });
+      text += e.verified ? t('tl.credit', { v: num(e.credit) }) : t('tl.unverified');
+      rows.push([at, [el('span', { class: 'chip' }, t('tl.close'))], [text, txLink(e.tx)],
         e.verified ? el('span', { class: tone(e.pnl) }, num(e.pnl, 2, true)) : '—']);
     } else if (e.kind === 'gas') {
-      rows.push([t, [el('span', { class: 'chip' }, 'Top-up de gas')],
-        [(e.bnb ? `+${num(e.bnb, 4)} BNB por ${num(e.usdt)} USDT` : 'Troca USDT → BNB') + network(e), txLink(e.tx)], null]);
+      rows.push([at, [el('span', { class: 'chip' }, t('tl.gas'))],
+        [(e.bnb ? t('tl.gas.d', { bnb: num(e.bnb, 4), usdt: num(e.usdt) }) : t('tl.gas.swap')) + network(e), txLink(e.tx)], null]);
     } else if (e.kind === 'cost') {
-      rows.push([t, [el('span', { class: 'chip' }, 'Rede')],
-        [(STEPS[e.step] || e.step || 'Transação') + (e.ok === false ? ' (revertida)' : '') + network(e), txLink(e.tx)], null]);
+      rows.push([at, [el('span', { class: 'chip' }, t('tl.net'))],
+        [(tmap('steps', e.step) || t('tl.tx')) + (e.ok === false ? t('tl.reverted') : '') + network(e), txLink(e.tx)], null]);
     }
   }
   if (!rows.length) {
-    box.append(el('p', { class: 'empty' }, 'Nenhuma operação, sinal ou top-up neste dia.'));
+    box.append(el('p', { class: 'empty' }, t('tl.empty')));
     return;
   }
   rows.sort((a, b) => b[0] - a[0]);
   const body = el('tbody');
-  for (const [t, kind, detail, result] of rows) {
-    body.append(el('tr', {}, el('td', { class: 'n' }, hm(new Date(t))), el('td', {}, ...kind),
+  for (const [at, kind, detail, result] of rows) {
+    body.append(el('tr', {}, el('td', { class: 'n' }, hm(new Date(at))), el('td', {}, ...kind),
       el('td', {}, ...detail), el('td', { class: 'n' }, result ?? '')));
   }
-  box.append(el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'Hora'), el('th', {}, 'Evento'),
-    el('th', {}, 'Detalhe'), el('th', { class: 'n' }, 'Resultado (USDT)'))), body));
+  box.append(el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, t('th.time')), el('th', {}, t('th.event')),
+    el('th', {}, t('th.detail')), el('th', { class: 'n' }, t('th.result')))), body));
 }
 
 // ---------- P&L bars + history ----------
@@ -285,12 +275,12 @@ function renderBars(day) {
   const top = Math.max(1, ...days.map((d) => Math.abs(d.pnl)));
   const mid = T + (H - T - B) / 2, scale = (H - T - B) / 2 / top;
   const slot = (W - L - R) / days.length, bw = Math.min(28, slot - 6);
-  const root = svg('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Resultado realizado por dia' });
+  const root = svg('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': t('bars.aria') });
   root.append(svg('line', { class: 'zero', x1: L, x2: W - R, y1: mid, y2: mid }));
   for (const [label, yy] of [['0', mid + 4], [`+${num(top, 1)}`, T + 8], [`−${num(top, 1)}`, H - B]]) {
-    const t = svg('text', { class: 'axis', x: L - 8, y: yy, 'text-anchor': 'end' });
-    t.textContent = label;
-    root.append(t);
+    const lab = svg('text', { class: 'axis', x: L - 8, y: yy, 'text-anchor': 'end' });
+    lab.textContent = label;
+    root.append(lab);
   }
   days.forEach((d, i) => {
     const cx = L + slot * i + slot / 2;
@@ -299,12 +289,12 @@ function renderBars(day) {
     root.append(svg('rect', { class: `bar ${tone(d.pnl)}${sel}`, x: (cx - bw / 2).toFixed(1),
       y: (d.pnl > 0 ? mid - h : mid).toFixed(1), width: bw.toFixed(1), height: h.toFixed(1), rx: 3 }));
     if (days.length <= 14 || i % 2 === 0 || sel) {
-      const t = svg('text', { class: `axis${sel}`, x: cx.toFixed(1), y: H - 10, 'text-anchor': 'middle' });
-      t.textContent = short(d.day);
-      root.append(t);
+      const lab = svg('text', { class: `axis${sel}`, x: cx.toFixed(1), y: H - 10, 'text-anchor': 'middle' });
+      lab.textContent = short(d.day);
+      root.append(lab);
     }
     const hit = svg('rect', { class: 'hitbar', x: (cx - slot / 2 + 1).toFixed(1), y: T, width: (slot - 2).toFixed(1), height: H - T - B });
-    const text = `${short(d.day)} · ${num(d.pnl, 2, true)} USDT · ${d.closes} fechamento(s) · ${d.gas} top-up(s)`;
+    const text = t('bars.tip', { d: short(d.day), v: num(d.pnl, 2, true), c: d.closes, g: d.gas });
     hit.addEventListener('mousemove', (ev) => showTip(text, ev));
     hit.addEventListener('mouseleave', hideTip);
     hit.addEventListener('click', () => { location.hash = d.day; });
@@ -323,10 +313,10 @@ function renderWeeks(day) {
   for (const w of [...(summary.weeks || [])].reverse()) {
     const [ys, ms, ds] = w.start.split('-').map(Number);
     const end = new Date(Date.UTC(ys, ms - 1, ds + 6)).toISOString().slice(0, 10);
-    const label = `${short(w.start)} a ${short(end)}` + (w.start === summary.weeks.at(-1).start ? ' (em andamento)' : '');
+    const label = t('week.range', { a: short(w.start), b: short(end) }) + (w.start === summary.weeks.at(-1).start ? t('week.live') : '');
     body.append(el('tr', { class: w.start === selStart ? 'sel' : '' },
       el('td', {}, el('a', { href: `#${w.start < summary.days[0].day ? summary.days[0].day : w.start}` }, label),
-        w.costs_partial ? el('span', { class: 'hint' }, ' · custos parciais') : null),
+        w.costs_partial ? el('span', { class: 'hint' }, t('week.partial')) : null),
       el('td', { class: `n ${tone(w.pnl)}` }, num(w.pnl, 2, true)),
       el('td', { class: 'n' }, num(w.fees)),
       el('td', { class: 'n' }, `${num(w.net_bnb, 5)} BNB`, el('br'), el('span', { class: 'hint' }, `${w.txs} tx`)),
@@ -341,7 +331,7 @@ function renderHistory(day) {
   body.replaceChildren();
   for (const d of [...summary.days].reverse()) {
     body.append(el('tr', { class: d.day === day ? 'sel' : '' },
-      el('td', {}, el('a', { href: `#${d.day}` }, `${short(d.day)}/${d.day.slice(0, 4)}`)),
+      el('td', {}, el('a', { href: `#${d.day}` }, full(d.day))),
       el('td', { class: `n ${tone(d.pnl)}` }, num(d.pnl, 2, true)),
       el('td', { class: `n ${tone(d.cumulative)}` }, num(d.cumulative, 2, true)),
       el('td', { class: 'n' }, String(d.closes + d.unverified)),
@@ -359,16 +349,19 @@ async function show() {
   if (!days.includes(day)) day = summary.today;
   const i = days.indexOf(day);
   const isToday = day === summary.today;
+  renderManual();
   $('title').textContent = dayTitle(day);
-  document.title = `perpbnbbot · ${short(day)}/${day.slice(0, 4)}`;
-  $('generated').textContent = `Dados de ${new Date(summary.generated).toLocaleString('pt-BR', { timeZone: TZ })} (horário de São Paulo)`
-    + (isToday ? ' · dia em andamento' : '');
+  document.title = `perpbnbbot · ${full(day)}`;
+  $('generated').textContent = t('generated', { when: new Date(summary.generated).toLocaleString(loc(), { timeZone: TZ }) })
+    + (isToday ? t('generated.live') : '');
   for (const [id, target] of [['prev', days[i - 1]], ['next', days[i + 1]], ['today', summary.today]]) {
     $(id).href = target ? `#${target}` : '#';
     $(id).classList.toggle('off', !target || (id === 'today' && isToday));
   }
-  $('note').hidden = !summary.note;
-  $('note').textContent = summary.note ? `⚠ ${summary.note}` : '';
+  const notes = (summary.notes || []).map((n) => t(`note.${n.code}`, { d: n.detail }));
+  if (!summary.notes && summary.note) notes.push(summary.note);
+  $('note').hidden = !notes.length;
+  $('note').textContent = notes.length ? `⚠ ${notes.join('; ')}` : '';
   renderTiles(summary.days[i], isToday);
   renderNow(isToday);
   renderBars(day);
@@ -384,13 +377,101 @@ async function load() {
   try {
     summary = await getJSON('summary.json');
   } catch (error) {
-    $('title').textContent = 'Não foi possível carregar os dados';
+    $('title').textContent = t('load.fail');
     $('generated').textContent = error.message;
     return;
   }
   await show();
 }
 
+// Static texts (data-i18n) and the language switch.
+function applyStatic() {
+  document.documentElement.lang = LOCALES[LANG];
+  for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
+  for (const btn of document.querySelectorAll('.lang button')) btn.setAttribute('aria-pressed', String(btn.dataset.lang === LANG));
+}
+for (const btn of document.querySelectorAll('.lang button')) {
+  btn.addEventListener('click', () => { setLang(btn.dataset.lang); applyStatic(); if (summary) show(); });
+}
+// "Refresh now": ask the server to run the data job, then wait for a newer summary.json.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function refreshNow() {
+  const button = $('refresh'), msg = $('refresh-msg');
+  const before = summary && summary.generated;
+  button.disabled = true;
+  msg.textContent = t('refresh.running');
+  try {
+    const response = await fetch('refresh', { method: 'POST', cache: 'no-store' });
+    if (response.status === 429) {
+      const wait = Number(response.headers.get('Retry-After')) || 60;
+      msg.textContent = t('refresh.busy', { s: wait });
+      return;
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    for (let i = 0; i < 60; i += 1) {          // up to ~2 min (a first run backfills signals)
+      await sleep(2000);
+      const fresh = await getJSON('summary.json');
+      if (fresh.generated !== before) {
+        summary = fresh;
+        await show();
+        msg.textContent = t('refresh.done', { t: hm(new Date()) });
+        return;
+      }
+    }
+    msg.textContent = t('refresh.slow');
+  } catch (error) {
+    msg.textContent = t('refresh.fail', { d: error.message });
+  } finally {
+    button.disabled = false;
+  }
+}
+$('refresh').addEventListener('click', refreshNow);
+
+// Manual open/close: the server checks the control password; the bot applies its own checks.
+function renderManual() {
+  const box = $('manual'), now = summary && summary.now;
+  box.hidden = !now;
+  if (!now) return;
+  const pos = now.position, side = now.trend > 0 ? 'LONG' : now.trend < 0 ? 'SHORT' : null;
+  const open = $('manual-open');
+  open.textContent = side ? t('manual.open', { side }) : t('manual.open.none');
+  open.className = `manual-btn ${side === 'SHORT' ? 'short' : ''}`;
+  open.disabled = Boolean(pos) || !side;
+  $('manual-close').disabled = !pos;
+}
+async function manual(action) {
+  const now = summary && summary.now, msg = $('manual-msg'), key = $('manual-key').value.trim();
+  if (!key) { msg.textContent = t('manual.nokey'); return; }
+  const side = action === 'open' ? (now.trend > 0 ? 'LONG' : 'SHORT') : (now.position.long ? 'LONG' : 'SHORT');
+  const question = action === 'open'
+    ? t('manual.confirm.open', { side, m: num(now.next_margin || now.margin), l: now.leverage })
+    : t('manual.confirm.close', { side });
+  if (!window.confirm(question)) return;
+  for (const id of ['manual-open', 'manual-close']) $(id).disabled = true;
+  try {
+    const response = await fetch('control', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'X-Control-Key': key },
+      body: JSON.stringify({ action }),
+    });
+    const wait = Number(response.headers.get('Retry-After')) || 0;
+    if (response.status === 401) { msg.textContent = t('manual.wrong'); return; }
+    if (response.status === 423) { msg.textContent = t('manual.locked', { m: Math.ceil(wait / 60) || 15 }); return; }
+    if (response.status === 429) { msg.textContent = t('manual.busy', { s: wait || 15 }); return; }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    msg.textContent = t('manual.sent');
+    await sleep(25000);                        // the bot loops every 5 s; the order then settles on chain
+    await refreshNow();
+    msg.textContent = '';
+  } catch (error) {
+    msg.textContent = t('manual.fail', { d: error.message });
+  } finally {
+    renderManual();
+  }
+}
+$('manual-open').addEventListener('click', () => manual('open'));
+$('manual-close').addEventListener('click', () => manual('close'));
+applyStatic();
 window.addEventListener('hashchange', () => { if (summary) show(); });
 load();
 setInterval(() => { if (document.visibilityState === 'visible') load(); }, 5 * 60 * 1000);

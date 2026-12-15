@@ -75,6 +75,7 @@ class ReversalHarness(unittest.TestCase):
         bot = Bot.__new__(Bot)
         bot.margin, bot.leverage, bot.stop_bps = 10 * SIZE, 10 * SIZE, 100
         bot.margin_bps = 0
+        bot.manual_file = None
         bot.auto_fund_bnb, bot.reserve, bot.signer = False, 10**15, None
         bot.margin_ok = True   # operator override; the guard has its own tests
         bot.auto_gas, bot.gas_threshold, bot.gas_target = False, 7 * 10**15, 15 * 10**15
@@ -437,6 +438,56 @@ class CostBookkeepingTests(unittest.TestCase):
     def test_malformed_receipt_never_raises(self):
         self.bot.log_cost(dict(step='open', hash='0xc'), dict(status='0x1'))
         self.assertEqual(self.bot.state['costs'], [])
+
+
+class ManualCommandTests(ReversalHarness):
+    def command(self, action, cid='c1', age=0):
+        path = Path(self.temp.name) / 'control.json'
+        path.write_text(json.dumps(dict(id=cid, action=action, time=NOW_MS / 1000 - age)))
+        self.bot.manual_file = path
+
+    def test_manual_close_closes_and_drops_any_reversal(self):
+        self.bot.state['reversal'] = dict(side=-1)
+        self.chain.signal = point(1)
+        self.command('close')
+        self.assertEqual(self.cycle(stop_live=True), 'Manual close requested')
+        self.assertEqual(self.orders[-1][:3], ('close', True, 'Manual close'))
+        self.assertNotIn('reversal', self.bot.state)
+
+    def test_same_command_runs_once_and_stale_commands_are_ignored(self):
+        self.chain.signal = point(1)
+        self.command('close')
+        self.cycle(stop_live=True)
+        self.bot.state.pop('order', None)
+        self.assertEqual(self.cycle(stop_live=True), 'Holding existing position; native stop remains active')
+        self.assertEqual(len(self.orders), 1)
+        self.command('close', cid='c2', age=kilo_bot.MANUAL_MAX_AGE + 5)
+        self.cycle(stop_live=True)
+        self.assertEqual(len(self.orders), 1)
+
+    def test_manual_open_follows_ema_side_without_waiting_for_a_fresh_trend(self):
+        self.chain.pos = None
+        self.bot.state = {'entered': True, 'side': 1}          # same side as EMA: normally waits
+        self.chain.signal = point(1)
+        with patch.object(kilo_bot, 'entry_blocked', return_value=False):
+            self.assertEqual(self.cycle(), 'Flat, waiting for fresh trend')
+            self.command('open')
+            self.assertEqual(self.cycle(), 'Manual open requested')
+        self.assertEqual(self.orders[-1][:3], ('open', True, 'Manual open'))
+        self.assertNotIn('manual_open', self.bot.state)
+
+    def test_manual_open_ignored_with_a_position_or_when_ema_side_changes(self):
+        self.chain.signal = point(1)
+        self.command('open')
+        self.assertEqual(self.cycle(stop_live=True), 'Manual open ignored: a position is already open')
+        self.assertEqual(self.orders, [])
+        self.chain.pos = None
+        self.bot.manual_file = None
+        self.bot.state = {'entered': True, 'side': 1, 'manual_open': dict(side=-1, requested=NOW_MS / 1000)}
+        with patch.object(kilo_bot, 'entry_blocked', return_value=False):
+            self.assertEqual(self.cycle(), 'Flat, waiting for fresh trend')
+        self.assertNotIn('manual_open', self.bot.state)
+        self.assertEqual(self.orders, [])
 
 
 class DeferralWindowTests(unittest.TestCase):
