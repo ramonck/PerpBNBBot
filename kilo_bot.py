@@ -22,6 +22,7 @@ PRODUCT_TYPES = ['uint256', 'address', 'uint256', 'uint256', 'uint256', 'bool'] 
 DOCUMENTED_MIN_MARGIN = 20 * SIZE
 # Auto gas: at most one USDT->BNB top-up per hour, and never above 0.05 BNB target.
 GAS_COOLDOWN = 3600
+MANUAL_MAX_AGE = 120     # seconds a manual command from the report page stays valid
 GAS_STEPS = ('gas_approve', 'gas_swap', 'revoke_gas_allowance')
 DEPOSIT_TOPICS = ['0x'+keccak(text='Transfer(address,address,uint256)').hex(),
                   None, '0x'+W[2:].zfill(64)]
@@ -147,6 +148,8 @@ class Bot:
         self.gas_target = int(args.gas_target_bnb * WEI)
         if self.auto_gas and not self.reserve < self.gas_threshold < self.gas_target <= WEI // 20:
             raise RuntimeError('Invalid gas top-up configuration: need reserve < threshold < target <= 0.05 BNB')
+        # Optional manual commands from the report page (written by report_refresh.py).
+        self.manual_file = Path(args.manual_command_file) if getattr(args, 'manual_command_file', None) else None
         self.base = Path(os.environ['STATE_DIRECTORY'])
         self.path = self.base / 'kilo-state.json'
         self.status_path = self.base / 'kilo-status.json'
@@ -178,6 +181,25 @@ class Bot:
         cent = SIZE // 100
         share = self.balance * self.margin_bps // 10000 // (WEI // SIZE) // cent * cent
         return max(self.margin, share)
+
+    def manual_command(self):
+        """A fresh, unseen manual command ('open' or 'close') from the report page, or None."""
+        if not self.manual_file:
+            return None
+        try:
+            cmd = json.loads(self.manual_file.read_text())
+        except (OSError, ValueError):
+            return None
+        if (not isinstance(cmd, dict) or cmd.get('action') not in ('open', 'close')
+                or not isinstance(cmd.get('id'), str) or cmd['id'] == self.state.get('manual_seen')):
+            return None
+        self.state['manual_seen'] = cmd['id']
+        self.persist()
+        if not isinstance(cmd.get('time'), (int, float)) or abs(time.time() - cmd['time']) > MANUAL_MAX_AGE:
+            print(f'{now()} Manual {cmd["action"]} ignored: stale command', flush=True)
+            return None
+        print(f'{now()} Manual {cmd["action"]} command received', flush=True)
+        return cmd
 
     def margin_note(self):
         if self.margin >= DOCUMENTED_MIN_MARGIN:
@@ -519,6 +541,27 @@ class Bot:
         if self.point is None or cutoff != self.point.time:
             self.point = signal()
         side = self.point.side
+        manual = None if check else self.manual_command()
+        if manual and manual['action'] == 'close':
+            if not self.pos:
+                self.status('Manual close ignored: no open position')
+                return
+            # A manual close is final: no reversal follows, and the bot waits for a fresh trend.
+            self.state.pop('reversal', None)
+            self.state.pop('manual_open', None)
+            self.persist()
+            if self.order('close', self.pos['long'], 'Manual close'):
+                self.status('Manual close requested')
+            return
+        if manual and manual['action'] == 'open':
+            if self.pos:
+                self.status('Manual open ignored: a position is already open')
+                return
+            if not side:
+                self.status('Manual open ignored: EMA has no side')
+                return
+            self.state['manual_open'] = dict(side=side, requested=time.time())
+            self.persist()
         if check:
             print(json.dumps(dict(position=self.pos, margin=self.margin, next_margin=self.entry_margin(), leverage=self.leverage,
                 usdt=self.balance, bnb=bnb(), price=self.price, signal=side, margin_note=self.margin_note(),
@@ -568,13 +611,20 @@ class Bot:
                 self.status(f'EMA reversal: {waiting}')
                 return
             side = self.point.side
-        if not side or (self.state.get('entered') and
-                       (side == self.state.get('side') or not self.point.allow_open)):
-            self.status('Flat, waiting for fresh trend')
-            return
-        if self.point.time == self.state.get('entry_signal'):
-            self.status('Flat, entry already used for this closed candle')
-            return
+        wanted = self.state.get('manual_open')
+        if wanted and (time.time() - wanted['requested'] > MANUAL_MAX_AGE * 3 or wanted['side'] != side):
+            self.state.pop('manual_open')
+            self.persist()
+            wanted = None
+            print(f'{now()} Manual open dropped: expired or EMA side changed', flush=True)
+        if not wanted:
+            if not side or (self.state.get('entered') and
+                           (side == self.state.get('side') or not self.point.allow_open)):
+                self.status('Flat, waiting for fresh trend')
+                return
+            if self.point.time == self.state.get('entry_signal'):
+                self.status('Flat, entry already used for this closed candle')
+                return
         if entry_blocked():
             self.status('Entry blocked: KiloEx position or order exists')
             return
@@ -591,9 +641,12 @@ class Bot:
             self.submit('approve',tx(U,'approve(address,uint256)',['address','uint256'],[K,required]))
             self.status('USDT approval requested')
             return
-        reason = 'EMA reversal' if self.state.get('reversal') else 'EMA trend'
+        reason = 'Manual open' if wanted else 'EMA reversal' if self.state.get('reversal') else 'EMA trend'
         if self.order('open', side == 1, reason):
-            self.status('Opening order requested')
+            if wanted:
+                self.state.pop('manual_open', None)
+                self.persist()
+            self.status('Manual open requested' if wanted else 'Opening order requested')
 
     def reversal_pending_reason(self):
         """Return why an opposite entry must still wait, or None when it may open now."""
@@ -651,6 +704,8 @@ def main():
                         help='While flat, swap USDT for BNB when BNB falls below --gas-threshold-bnb')
     parser.add_argument('--gas-threshold-bnb', type=D, default=D('0.007'))
     parser.add_argument('--gas-target-bnb', type=D, default=D('0.015'))
+    parser.add_argument('--manual-command-file',
+                        help='Read open/close commands from the report page here (off when unset)')
     args = parser.parse_args()
     args.check = args.check or args.history_check
     bot = Bot(args)
