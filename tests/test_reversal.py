@@ -14,7 +14,7 @@ from eth_abi import decode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kilo_bot  # noqa: E402
 from kilo_bot import Bot, STEP, SIZE  # noqa: E402
-from kilo_signals import Signal, defer_conflicting_entries  # noqa: E402
+from kilo_signals import Candle, Signal, defer_conflicting_entries, desired_side, ut_bot_series, ut_bot_state  # noqa: E402
 
 NOW_MS = 1_797_000_000_000 // STEP * STEP + 60_000   # one minute after a 15m close
 CUTOFF = NOW_MS // STEP * STEP
@@ -22,8 +22,10 @@ LONG_POS = dict(product=5, leverage=10 * SIZE, price=600 * SIZE, margin=30 * SIZ
 SHORT_10 = dict(product=5, leverage=10 * SIZE, price=600 * SIZE, margin=10 * SIZE, long=False)
 
 
-def point(side, time=CUTOFF, allow_open=True):
-    return Signal(time, 0, 0, 0, 0, side, side, '', allow_open=allow_open)
+def point(side, time=CUTOFF, allow_open=True, ut_side=None):
+    # UT aligned with the EMA side unless a test says otherwise.
+    return Signal(time, 0, 0, 0, 0, side, side, '', allow_open=allow_open,
+                  ut_side=side if ut_side is None else ut_side)
 
 
 class Chain:
@@ -34,6 +36,7 @@ class Chain:
         self.pending = False
         self.book_orders = 0
         self.signal = point(-1)
+        self.mark = 600 * SIZE
         self.bnb = 10**17
         self.gas_allowance = 0
         self.gas_premium = 1003   # router quote vs oracle, per mille
@@ -74,6 +77,7 @@ class ReversalHarness(unittest.TestCase):
     def make_bot(self, state):
         bot = Bot.__new__(Bot)
         bot.margin, bot.leverage, bot.stop_bps = 10 * SIZE, 10 * SIZE, 100
+        bot.breakeven_bps, bot.ut_timing = 100, True
         bot.margin_bps = 0
         bot.manual_file = None
         bot.auto_fund_bnb, bot.reserve, bot.signer = False, 10**15, None
@@ -110,7 +114,7 @@ class ReversalHarness(unittest.TestCase):
             p('usdt', return_value=50 * 10**18)
             p('pending_kilo_request', side_effect=lambda: chain.pending)
             p('read', side_effect=chain.read)
-            p('mark', return_value=600 * SIZE)
+            p('mark', side_effect=lambda: chain.mark)
             p('stop_order', return_value=(5 if stop_live else 0,))
             p('signal', side_effect=lambda: chain.signal)
             p('product', return_value=[0, 0, SIZE, 100 * SIZE, 0, True])
@@ -554,14 +558,140 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn('Realized P&L before', report)
 
 
-class MarginTests(unittest.TestCase):
-    def test_default_margin_is_ten_usdt(self):
+class MarginTests(ReversalHarness):
+    def test_default_margin_is_thirty_usdt_at_sixty_percent(self):
         with patch.object(sys, 'argv', ['kilo_bot.py', '--check']), \
              patch.object(kilo_bot, 'Bot') as bot:
             bot.return_value.state = {}
             bot.return_value.run_once.return_value = None
             kilo_bot.main()
-        self.assertEqual(bot.call_args.args[0].margin_usdt, 10)
+        args = bot.call_args.args[0]
+        self.assertEqual((args.margin_usdt, args.margin_pct), (30, 60))
+        self.assertEqual((args.breakeven_bps, args.no_ut_timing), (100, False))
+
+    def test_entry_margin_minimum_and_sixty_percent_examples(self):
+        bot = self.bot
+        bot.margin, bot.margin_bps = 30 * SIZE, 6000
+        for free, margin in ((40, 30), (50, 30), (100, 60), (200, 120)):
+            bot.balance = free * 10**18
+            self.assertEqual(bot.entry_margin(), margin * SIZE, free)
+
+
+class UtBotTests(unittest.TestCase):
+    def candles(self, prices):
+        start = 3600000 * 10000
+        return [Candle(start + (i + 1) * STEP, price, price + 1, price - 1, price, 100.0)
+                for i, price in enumerate(prices)]
+
+    def test_dual_engine_state_flips_on_crosses(self):
+        flat = self.candles([100.0] * 640)
+        self.assertEqual(ut_bot_state(flat[:500]), 0)      # ATR-300 warmup not done
+        self.assertEqual(ut_bot_state(flat), 1)
+        dropped = self.candles([100.0] * 640 + [90.0] * 10)
+        self.assertEqual(ut_bot_state(dropped), -1)
+        recovered = self.candles([100.0] * 640 + [90.0] * 10 + [130.0] * 10)
+        self.assertEqual(ut_bot_state(recovered), 1)
+        series = ut_bot_series(recovered)
+        self.assertEqual(series[recovered[639].time], 1)
+        self.assertEqual(series[recovered[-1].time], 1)
+
+    def test_desired_side_needs_ut_agreement(self):
+        self.assertEqual(desired_side(point(1, ut_side=1)), 1)
+        self.assertEqual(desired_side(point(1, ut_side=-1)), 0)
+        self.assertEqual(desired_side(point(-1, ut_side=0)), 0)
+
+
+class BounceAndBlockTests(ReversalHarness):
+    def test_bounce_exit_then_reentry_when_ut_realigns(self):
+        self.chain.signal = point(1, ut_side=-1)           # EMA long, UT short: bounce
+        phase = self.cycle(stop_live=True)
+        self.assertEqual(self.orders, [('close', True, 'UT bounce exit', 30 * SIZE)])
+        self.assertIn('UT bounce exit', phase)
+        self.assertNotIn('reversal', self.bot.state)
+        self.assertNotIn('entry_block', self.bot.state)
+        self.settle_close()
+        self.bot.state.pop('stop')
+        self.assertIn('waiting for fresh trend', self.cycle())   # still flat while UT disagrees
+        self.assertEqual(len(self.orders), 1)
+        self.chain.signal = self.bot.point = point(1, ut_side=1)
+        self.assertEqual(self.cycle(), 'Opening order requested')
+        self.assertEqual(self.orders[-1][:3], ('open', True, 'EMA trend'))
+
+    def test_stop_block_waits_until_desired_passes_through_flat(self):
+        self.chain.pos = None
+        self.bot.state.pop('stop')
+        self.bot.state.update(strategy_v2=True, entry_block=dict(side=1, reason='stop'),
+                              last_close=dict(time=kilo_bot.now(), open_tx='0xopen1', confirmed=True))
+        self.chain.signal = point(1, ut_side=1)
+        self.assertIn('waiting for fresh trend', self.cycle())
+        self.assertEqual(self.orders, [])
+        self.chain.signal = self.bot.point = point(1, ut_side=-1)   # desired flat: block clears
+        self.cycle()
+        self.assertNotIn('entry_block', self.bot.state)
+        self.chain.signal = self.bot.point = point(1, ut_side=1)
+        self.assertEqual(self.cycle(), 'Opening order requested')
+
+    def test_manual_position_holds_through_bounce(self):
+        self.bot.state['manual_position'] = dict(open_tx='0xopen1', side=1)
+        self.chain.signal = point(1, ut_side=-1)
+        self.assertIn('Holding existing position', self.cycle(stop_live=True))
+        self.assertEqual(self.orders, [])
+
+
+class BreakevenTests(ReversalHarness):
+    def test_breakeven_creates_new_stop_then_cancels_old(self):
+        self.chain.signal = point(1, ut_side=1)
+        self.chain.mark = 607 * SIZE                       # +1.17% from the 600 entry
+        with patch.object(kilo_bot, 'stop_fees', return_value=(10**14, 10**14)):
+            phase = self.cycle(stop_live=True)
+        self.assertIn('Breakeven stop requested', phase)
+        step, item = self.submits[-1]
+        self.assertEqual(step, 'breakeven_stop')
+        self.assertEqual(item['to'], kilo_bot.BOOK)
+        self.assertEqual(item['value'], hex(10**14))
+        data = bytes.fromhex(item['data'][2:])
+        self.assertEqual(data[:4], kilo_bot.keccak(
+            text='createDecreaseOrderV3(uint256,uint256,bool,uint256,bool,uint256,bytes)')[:4])
+        values = decode(['uint256', 'uint256', 'bool', 'uint256', 'bool', 'uint256', 'bytes'], data[4:])
+        self.assertEqual(values, (5, 30 * SIZE, True, 600 * SIZE, False, 10**14, b'\x00'))
+        # Settlement adopts the new stop and queues the old one for cancellation.
+        self.bot.state['order'] = dict(step='breakeven_stop', hash='0xbe', margin=30 * SIZE,
+                                       long=True, trigger=600 * SIZE, open_tx='0xopen1')
+        words = [9, 5, 30 * SIZE, 1, 600 * SIZE, 0, 10**14, 0]
+        log = dict(address=kilo_bot.BOOK,
+                   topics=[kilo_bot.topic(kilo_bot.CREATE_STOP), kilo_bot.WALLET_TOPIC],
+                   data='0x' + b''.join(w.to_bytes(32, 'big') for w in words).hex())
+        receipt = dict(status='0x1', blockNumber='0x10', logs=[log])
+        with patch.object(kilo_bot, 'rpc', return_value=receipt):
+            self.assertFalse(self.bot.settle())
+        self.assertEqual(self.bot.state['stop'], dict(index=9, price=600 * SIZE, start=16))
+        self.assertEqual(self.bot.state['extra_stops'], [7])
+        self.assertTrue(self.bot.state['breakeven']['done'])
+        self.assertEqual(self.bot.state['breakeven']['old_index'], 7)
+        # Next cycle cancels the replaced stop before any signal decision.
+        self.assertIn('Cancelling replaced native stop', self.cycle(stop_live=True))
+        self.assertEqual([s[0] for s in self.submits], ['breakeven_stop', 'cancel_stop'])
+
+    def test_breakeven_disabled_with_zero(self):
+        self.bot.breakeven_bps = 0
+        self.chain.signal = point(1, ut_side=1)
+        self.chain.mark = 607 * SIZE
+        self.assertIn('Holding existing position', self.cycle(stop_live=True))
+        self.assertEqual(self.submits, [])
+
+    def test_breakeven_revert_and_low_bnb_do_not_block(self):
+        self.bot.state['order'] = dict(step='breakeven_stop', hash='0xbe', open_tx='0xopen1')
+        with patch.object(kilo_bot, 'rpc', return_value=dict(status='0x0', logs=[])):
+            self.assertFalse(self.bot.settle())
+        self.assertNotIn('blocked', self.bot.state)
+        self.assertEqual(self.bot.state['breakeven_failed']['open_tx'], '0xopen1')
+        self.bot.pos, self.bot.price = dict(LONG_POS), 607 * SIZE
+        self.bot.state.pop('breakeven_failed')
+        with patch.object(kilo_bot, 'stop_fees', return_value=(10**14, 10**14)), \
+             patch.object(self.bot, 'submit',
+                          side_effect=RuntimeError('Insufficient BNB for transaction and closing reserve')):
+            phase = self.bot.maybe_breakeven(1)
+        self.assertIn('insufficient BNB', phase)
 
 
 if __name__ == '__main__':

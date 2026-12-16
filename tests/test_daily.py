@@ -38,11 +38,13 @@ def candles(count):
     return [Candle(first + i * STEP, 447.0, 448.0, 446.0, 447.0 + (i % 7) / 10, 100.0) for i in range(count)]
 
 
-def fake_signal(window):
+def fake_signal(window, ut_side=0):
     """Short until 11:00 São Paulo (14:00Z) on the 14th, long after; actions mark the flip."""
     t = window[-1].time
     flip = int(datetime(2026, 12, 14, 14, 0, tzinfo=timezone.utc).timestamp() * 1000)
-    return SimpleNamespace(side=1 if t >= flip else -1, action='FS / AL' if t == flip else '', allow_open=True)
+    side = 1 if t >= flip else -1
+    return SimpleNamespace(side=side, action='FS / AL' if t == flip else '', allow_open=True,
+                           ut_side=ut_side or side)
 
 
 class DailyDataTests(unittest.TestCase):
@@ -105,7 +107,7 @@ class DailyDataTests(unittest.TestCase):
         old = self.out / 'day' / '2026-12-10.json'
         old.write_text('{"day":"2026-12-10","candles":[],"events":[],"kept":true}', encoding='utf-8')
         calls = []
-        with patch.object(kilo_daily, 'bot_signal', side_effect=lambda w: calls.append(1) or fake_signal(w)):
+        with patch.object(kilo_daily, 'bot_signal', side_effect=lambda w, ut=0: calls.append(1) or fake_signal(w, ut)):
             kilo_daily.build(STATUS, dict(history=HISTORY), self.archive, self.out,
                              candles=candles(1202), now=NOW)
         self.assertEqual(len(calls), 0)                             # same closed candles: nothing recomputed
@@ -176,11 +178,14 @@ class DailyDataTests(unittest.TestCase):
         self.assertAlmostEqual(opened['net_bnb'], 0.00008)
 
     def test_bot_signal_is_the_bots_rule(self):
+        from kilo_signals import Signal
         window = candles(500)
-        with patch.object(kilo_daily, 'defer_conflicting_entries', return_value=iter(['a', 'b'])) as defer, \
+        last = Signal(window[-1].time, 0, 0, 0, 0, -1, -1, '')
+        with patch.object(kilo_daily, 'defer_conflicting_entries', return_value=iter([last])) as defer, \
              patch.object(kilo_daily, 'ema_scalping', return_value=['p']) as ema:
-            self.assertEqual(kilo_daily.bot_signal(window), 'b')
-        ema.assert_called_once_with(window, trend_confirm_short_exit=True)
+            point = kilo_daily.bot_signal(window, ut_side=-1)
+        self.assertEqual((point.side, point.ut_side), (-1, -1))
+        ema.assert_called_once_with(window, confirmation_bars=2, trend_confirm_short_exit=True)
         defer.assert_called_once_with(window, ['p'])
 
 

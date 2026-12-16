@@ -22,7 +22,10 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from kilo_signals import Candle, STEP, defer_conflicting_entries, ema_scalping
+from dataclasses import replace
+
+from kilo_signals import (Candle, STEP, Signal, defer_conflicting_entries, desired_side,
+                          ema_scalping, ut_bot_series)
 
 ZONE = ZoneInfo('America/Sao_Paulo')
 WINDOW = 500            # the bot computes each signal from exactly 500 closed candles
@@ -32,7 +35,7 @@ FALLBACK_RPC = 'https://bsc-dataseed.bnbchain.org'
 NOTES = dict(signals='Sinais EMA não atualizados nesta execução: {}',
              costs='Custos de rede antigos não consultados: {}')
 TX = re.compile(r'0x[0-9a-fA-F]{64}')
-DAY_FORMAT = 2         # bump to rewrite every stored day file once after a format change
+DAY_FORMAT = 3         # bump to rewrite every stored day file once after a format change
 KLINES = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit={}'
 
 
@@ -50,31 +53,54 @@ def save_json(path, value):
     temp.replace(path)
 
 
-def fetch_candles(limit):
-    with urlopen(KLINES.format(limit), timeout=15) as response:
-        rows = json.load(response)
+def fetch_candles(limit, end_time=None):
+    """Closed 15m candles, paginating backwards with endTime past Aster's page size.
+
+    The UT Bot timing needs ~1300 candles of warmup before the archived window,
+    so a backfill asks for more than one 1500-candle page.
+    """
+    rows, remaining = [], limit
+    while remaining > 0:
+        url = KLINES.format(min(1500, remaining))
+        if end_time is not None:
+            url += f'&endTime={end_time}'
+        with urlopen(url, timeout=15) as response:
+            batch = json.load(response)
+        if not batch:
+            break
+        rows = batch + rows
+        remaining -= len(batch)
+        end_time = batch[0][0] - 1
+        if len(batch) < 2:
+            break
     cutoff = int(time.time() * 1000) // STEP * STEP
     candles = [Candle(row[6] + 1, *map(float, row[1:6])) for row in rows if row[6] + 1 <= cutoff]
+    candles = sorted({candle.time: candle for candle in candles}.values(), key=lambda c: c.time)
     if any(b.time - a.time != STEP for a, b in zip(candles, candles[1:])):
         raise RuntimeError('15-minute candle history has gaps')
     return candles
 
 
-def bot_signal(window):
-    """Exactly the bot's rule: the last point over 500 closed candles."""
-    return list(defer_conflicting_entries(window, ema_scalping(window, trend_confirm_short_exit=True)))[-1]
+def bot_signal(window, ut_side=0):
+    """Exactly the bot's rule: EMA confirm-2 over 500 closed candles, UT timing attached."""
+    point = list(defer_conflicting_entries(window, ema_scalping(
+        window, confirmation_bars=2, trend_confirm_short_exit=True)))[-1]
+    return replace(point, ut_side=ut_side) if isinstance(point, Signal) else point
 
 
 def update_signals(archive, candles, now_ms):
     """Archive the bot's signal for every closed candle not seen yet (within the backfill)."""
     start = now_ms - BACKFILL_DAYS * 86_400_000
+    ut = ut_bot_series(candles)   # one pass over the whole history, warmup included
     added = 0
     for i in range(WINDOW - 1, len(candles)):
         candle = candles[i]
         if str(candle.time) in archive or candle.time < start:
             continue
-        point = bot_signal(candles[i - WINDOW + 1:i + 1])
+        point = bot_signal(candles[i - WINDOW + 1:i + 1], ut.get(candle.time, 0))
         archive[str(candle.time)] = dict(side=point.side, action=point.action, allow=point.allow_open,
+                                         ut=getattr(point, 'ut_side', 0),
+                                         desired=desired_side(point) if isinstance(point, Signal) else point.side,
                                          close=candle.close, high=candle.high, low=candle.low)
         added += 1
     return added
@@ -200,7 +226,9 @@ def current(status):
     stop = status.get('native_stop')
     return dict(updated=status.get('updated'), phase=status.get('phase'), error=status.get('error'),
                 open_fee=fee, estimate=estimate,
-                trend=status.get('trend'), price=price and price / 10**8,
+                trend=status.get('trend'), ut_side=status.get('ut_side'), desired=status.get('desired'),
+                entry_block=status.get('entry_block'), breakeven=status.get('breakeven'),
+                price=price and price / 10**8,
                 usdt=status['usdt'] / 10**18 if status.get('usdt') is not None else None,
                 margin=(status.get('margin') or 0) / 10**8, margin_pct=status.get('margin_pct'),
                 next_margin=status['next_margin'] / 10**8 if status.get('next_margin') else None, leverage=(status.get('leverage') or 0) / 10**8,
@@ -220,7 +248,8 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
         if candles is None and fetch:
             newest = max(map(int, signals), default=0)
             missing = (int(now.timestamp() * 1000) - newest) // STEP if newest else BACKFILL_DAYS * 96
-            candles = fetch_candles(min(1500, WINDOW + max(int(missing), 1) + 2))
+            # EMA window + new candles + UT warmup before the oldest archived one.
+            candles = fetch_candles(min(2600, max(2000, WINDOW + max(int(missing), 1) + 1302)))
         if candles:
             update_signals(signals, candles, int(now.timestamp() * 1000))
     except Exception as error:   # stale signals beat no report
@@ -300,7 +329,10 @@ def build(status, state, archive_dir, out_dir, candles=None, now=None, fetch=Tru
                    net_usd=round(sum(e['net_usd'] or 0 for e in paid), 8), txs=len(paid),
                    costs_partial=tracked_from is None or day < tracked_from,
                    flips=sum(bool(b['action']) for b in bars),
-                   end_side=bars[-1]['side'] if bars else None, has_signals=bool(bars))
+                   end_side=bars[-1]['side'] if bars else None,
+                   end_ut=bars[-1].get('ut') if bars else None,
+                   end_desired=bars[-1].get('desired') if bars else None,
+                   has_signals=bool(bars))
         summary.append(row)
         week = weeks.setdefault(day - timedelta(days=day.weekday()), dict(
             start=(day - timedelta(days=day.weekday())).isoformat(), days=0, pnl=0.0, fees=0.0,
