@@ -23,6 +23,15 @@ out = ['perpbnbbot | KiloEx BNB/USD perpetual | BNB Chain',
        f'Status: {state["phase"]}' if age <= 90 else f'Status: stale ({age}s) | last reported {state["phase"]}',
        f'Configured margin: {money(state["margin"])} USDT | leverage: {state["leverage"]/10**8:g}x',
        f'EMA trend: { {1:"LONG",-1:"SHORT"}.get(state["trend"],"Unavailable") }']
+if state.get('ut_side') is not None:
+    names = {1: 'LONG', -1: 'SHORT', 0: 'FLAT'}
+    out.append(f'UT Bot 30m: {names.get(state["ut_side"], "Unavailable")} | '
+               f'desired: {names.get(state.get("desired"), "Unavailable")}')
+if block := state.get('entry_block'):
+    out.append(f'Entry block: {"LONG" if block.get("side") == 1 else "SHORT"} '
+               f'({block.get("reason", "stop")}) until the signal resets')
+if (state.get('breakeven') or {}).get('done'):
+    out.append(f'Breakeven stop active at {money(state["breakeven"]["price"])} USD')
 if state.get('margin_note'):
     out.append(f'Margin note: {state["margin_note"]}')
 if state['error']:

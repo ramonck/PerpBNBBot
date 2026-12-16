@@ -2,15 +2,15 @@
 
 🌐 [English](README.md) · [Português](README.pt-BR.md) · **Español**
 
-Bot en Python para el perpetuo **BNB/USD en KiloEx**, en **BNB Chain** (chain ID 56). La estrategia define el lado de la entrada; con una posición abierta, una EMA opuesta confirmada en una vela cerrada de 15 min cierra la posición y solo después abre el lado opuesto. El proyecto no usa LLM, navegador ni servicios de billetera de terceros.
+Bot en Python para el perpetuo **BNB/USD en KiloEx**, en **BNB Chain** (chain ID 56). La tendencia EMA define el lado y la onda del UT Bot de 30 min define el timing: la posición solo se mantiene mientras ambos coinciden, así que los rebotes contra la tendencia salen a flat y reentran cuando la onda se realinea. Una EMA opuesta confirmada en velas cerradas de 15 min cierra la posición y solo después abre el lado opuesto. El proyecto no usa LLM, navegador ni servicios de billetera de terceros.
 
 > El modo real firma transacciones y puede perder el margen. Un stop nativo no garantiza el precio de ejecución ni evita toda liquidación. Empieza con la comprobación sin firma; no es un backtest.
 
 ## Cómo funciona
 
-1. **Señal:** el bot lee 500 velas cerradas de BNBUSDT de 15 min en Aster. Las convierte a Heikin-Ashi y usa bandas EMA de 21 periodos sobre máximos y mínimos, con filtro de pendiente. La confirmación alcista de 1h ayuda a filtrar el cambio de sesgo bajista a alcista; una señal de reversión reciente en sentido opuesto puede aplazar la entrada.
-2. **Ejecución:** lee la posición y las órdenes en KiloEx. No abre una nueva entrada si hay posición, una solicitud de mercado pendiente identificada u órdenes en el libro de la billetera. La entrada ya solicita el stop nativo. El primer ciclo al iniciar solo observa; después, el bucle intenta verificar el estado cada 5 segundos y actualiza la señal con cada vela cerrada.
-3. **Protección:** el stop queda en KiloEx. Si el bot no puede verificar el stop registrado, puede enviar un cierre de protección. Conserva el estado privado entre reinicios: empezar con el estado vacío cuando ya existe una posición **no** es un procedimiento seguro de migración. Ejecuta solo una instancia por billetera y no uses la misma billetera en otro bot.
+1. **Señal:** el bot lee 1500 velas cerradas de BNBUSDT de 15 min en Aster. La tendencia usa las últimas 500: conversión Heikin-Ashi y bandas EMA de 21 periodos sobre máximos y mínimos, con filtro de pendiente, confirmadas por 2 velas cerradas consecutivas. La confirmación alcista de 1h ayuda a filtrar el cambio de sesgo bajista a alcista; una señal de reversión reciente en sentido opuesto puede aplazar la entrada. El timing viene del UT Bot 2026 en velas de 30 min agregadas del mismo historial (motor doble: compra Key 2 / ATR 300, venta Key 2 / ATR 1). El estado deseado es el lado de la EMA solo mientras el UT coincide con él, y flat en caso contrario (`--no-ut-timing` mantiene solo por la tendencia EMA).
+2. **Ejecución:** lee la posición y las órdenes en KiloEx. No abre una nueva entrada si hay posición, una solicitud de mercado pendiente identificada u órdenes en el libro de la billetera. La entrada ya solicita el stop nativo. Tras una salida por stop (o un cierre manual) el mismo lado queda bloqueado hasta que el estado deseado pase por flat (o cambie el lado de la EMA, tras un cierre manual); una salida por rebote puede reentrar en el mismo lado en cuanto el UT se realinee. El primer ciclo al iniciar solo observa; después, el bucle intenta verificar el estado cada 5 segundos y actualiza la señal con cada vela cerrada.
+3. **Protección:** el stop queda en KiloEx, al 1% del precio de referencia en la entrada (`--stop-bps`). Cuando la operación está un 1% en ganancia (`--breakeven-bps 100`; `0` lo desactiva), el bot crea primero un nuevo stop nativo en el precio de entrada y solo después cancela el antiguo, así la posición nunca queda sin protección mientras el cambio se liquida; si el cambio falla, el stop original permanece y no se reintenta en esa operación. En el suelo actual de gas de BNB Chain, 0,05 gwei, reemplazar el stop cuesta unos $0,02 de gas, y cancelar el stop antiguo devuelve su comisión de ejecución del keeper. Si el bot no puede verificar el stop registrado, puede enviar un cierre de protección. Conserva el estado privado entre reinicios: empezar con el estado vacío cuando ya existe una posición **no** es un procedimiento seguro de migración. Ejecuta solo una instancia por billetera y no uses la misma billetera en otro bot.
 4. **Informe:** lee el estado local y separa el P&L abierto (estimado) del último cierre registrado. El P&L abierto no incluye todos los costos; el resultado de cierre en USDT excluye el gas pagado en BNB. La copia pública no contiene la URL ni el servidor del informe privado.
 
 | Archivo | Responsabilidad |
@@ -56,10 +56,10 @@ Ejemplo de inicio **real**, solo después de verificar la billetera, la red, el 
 
 ```bash
 export CREDENTIALS_DIRECTORY='/ruta/privada/de/credenciales'
-python kilo_bot.py --live --margin-usdt 10 --leverage 2 --stop-bps 100 --reserve-bnb 0.005
+python kilo_bot.py --live --margin-usdt 30 --margin-pct 60 --leverage 10 --stop-bps 100 --breakeven-bps 100 --reserve-bnb 0.005
 ```
 
-`--stop-bps 100` define una distancia nominal del 1% respecto del precio de referencia en el momento de la solicitud. Sin `--auto-fund-bnb` el bot nunca cambia BNB por USDT; esa opción aparte autoriza un cambio inicial si falta USDT. Sin `--check` o `--live` el programa no arranca.
+`--stop-bps 100` define una distancia nominal del 1% respecto del precio de referencia en el momento de la solicitud. Los valores anteriores son los predeterminados y pueden omitirse; mira Margen abajo para el porqué de los valores de tamaño (mínimo de 30 USDT y 60% del USDT libre). Sin `--auto-fund-bnb` el bot nunca cambia BNB por USDT; esa opción aparte autoriza un cambio inicial si falta USDT. Sin `--check` o `--live` el programa no arranca.
 
 ### Recarga automática de gas (`--auto-gas`)
 
@@ -84,8 +84,10 @@ python kilo_daily.py --status "$STATE_DIRECTORY/kilo-status.json" \
 
 Para cada día (hora de São Paulo) muestra operaciones, señales EMA, recargas de gas y el
 resultado realizado, con navegación entre días. Las señales se recalculan con las velas
-cerradas de 15 min usando la misma regla del bot (ventana de 500 velas) y se guardan en el
-archivo de `--archive`; la primera ejecución rellena 7 días y las siguientes solo calculan
+cerradas de 15 min usando la misma regla del bot (EMA con confirmación de 2 velas en una
+ventana de 500 velas más el timing UT Bot de 30 min, trayendo hasta ~2600 velas para el
+calentamiento del UT) y se guardan en el archivo de `--archive`, incluyendo el lado del
+UT y el estado deseado por vela; la primera ejecución rellena 7 días y las siguientes solo calculan
 las velas nuevas. Solo se reescriben los archivos de hoy y de ayer (todos, una vez, cuando
 cambia `DAY_FORMAT`).
 
@@ -120,8 +122,10 @@ Cómo pasa un comando: la página envía `POST control` con la contraseña en la
 `X-Control-Key`; `report_refresh.py` la comprueba (comparación en tiempo constante) y
 escribe un pequeño archivo de comando; el bot lee ese archivo en su siguiente ciclo (cada 5
 segundos) y aplica sus comprobaciones habituales. La apertura manual usa la regla de margen
-normal y abre con el stop nativo del 1%. Tras un cierre manual el bot **no** invierte la
-posición; espera el próximo giro de la EMA, así que la ganancia realizada queda realizada.
+normal y abre con el stop nativo del 1%. Una posición abierta manualmente atraviesa los
+rebotes del UT sin salir (sin salida por rebote); la reversión por giro de la EMA y el
+cambio del stop a breakeven siguen aplicando. Tras un cierre manual el bot **no** invierte
+la posición; espera el próximo giro de la EMA, así que la ganancia realizada queda realizada.
 
 Límites de seguridad:
 
@@ -199,26 +203,41 @@ Con una posición abierta, si la señal EMA de la última vela **cerrada** de 15
 lado opuesto, el bot guarda la intención de reversión en el estado y solicita el cierre.
 La entrada opuesta solo se envía después de: recibo de liquidación confirmado con crédito
 único, billetera sin posición de BNB, ninguna solicitud pendiente en KiloEx, ninguna orden
-en el libro (stop nativo antiguo cancelado) y una nueva comprobación de la señal. Si la
-señal vuelve, la reversión se cancela; si la entrada está aplazada por el filtro de
-reversión, espera. Cada vela cerrada solo puede generar una entrada, y la solicitud
-guardada antes del envío impide una entrada doble tras un reinicio.
+en el libro (stop nativo antiguo cancelado), una nueva comprobación de la señal y la
+alineación del UT Bot con la nueva tendencia. Si la señal EMA vuelve, la reversión se
+cancela y ese lado espera un nuevo cambio de tendencia; esperar la alineación del UT no
+cancela la reversión. Si la entrada está aplazada por el filtro de reversión, espera.
+Cada vela cerrada solo puede generar una entrada, y la solicitud guardada antes del envío
+impide una entrada doble tras un reinicio.
+
+Si en cambio la tendencia EMA está intacta pero la onda del UT Bot de 30 min gira contra
+ella, el bot cierra como salida por rebote y queda flat hasta que el UT se realinee, y
+después reentra en el mismo lado. Desplegar esta regla sobre una posición abierta con la
+regla antigua (solo EMA) la cerrará por rebote en el primer ciclo si el UT no coincide,
+así que despliega sin posición si es posible y conserva siempre el directorio de estado.
 
 ### Margen
 
-El margen por defecto para posiciones **nuevas** es 10 USDT; las posiciones, órdenes,
-stops y apalancamiento existentes no cambian (el cierre usa el margen de la propia
-posición). La documentación de KiloEx indica un margen mínimo de apertura de 20 USDT, que
-varía con el apalancamiento, y no se conoce una lectura on-chain de ese mínimo. Por eso,
-por debajo de 20 USDT el bot **no** aumenta el margen: pausa las nuevas entradas (y
-mantiene la posición en lugar de hacer media reversión) y muestra el motivo en el informe.
-Para intentarlo de todos modos, tras confirmar el mínimo por tu cuenta, usa
-`--allow-below-documented-min-margin`.
+Cada entrada **nueva** usa el **60% del USDT libre** en la billetera en el momento de la
+entrada (`--margin-pct 60`), redondeado hacia abajo a céntimos, pero nunca menos de
+**30 USDT** (`--margin-usdt 30`): con 40 USDT libres el margen es 30; con 50 USDT, 30;
+con 100 USDT, 60; con 200 USDT, 120. Las posiciones, órdenes, stops y apalancamiento
+existentes no cambian (el cierre usa el margen de la propia posición), y la recarga de
+gas solo reserva el USDT del margen mínimo.
 
-Con `--margin-pct N` (0 a 90; por defecto 0, desactivado) cada entrada **nueva** usa el N%
-del USDT libre en la billetera en el momento de la entrada, redondeado hacia abajo a
-céntimos y nunca por debajo de `--margin-usdt`. Ejemplo con `--margin-usdt 10
---margin-pct 40`: con 16,40 USDT libres el margen es 10; con 50 USDT, 20. El
-apalancamiento no cambia; lo que crece o se reduce con el saldo es el tamaño de la
-posición. La posición abierta nunca se modifica, y la recarga de gas solo reserva el USDT
-del margen mínimo.
+Por qué estos valores: con el apalancamiento predeterminado de 10x el nocional mínimo es
+$300, así que los costos fijos de keeper/gas (unos $0,11 por ciclo de entrada/salida)
+más la comisión de 0,05% + 0,05% de KiloEx quedan en torno al 0,14% del nocional, en
+vez de ~0,21% en un nocional de $100: las salidas por rebote del timing UT hacen que ese
+costo fijo pese. El mínimo de 30 USDT también supera el margen mínimo de apertura
+documentado por KiloEx, de 20 USDT, así que no hace falta ninguna bandera de excepción
+(por debajo de 20 USDT el bot sigue pausando las nuevas entradas en vez de aumentar el
+margen, salvo con `--allow-below-documented-min-margin` tras confirmar el mínimo por tu
+cuenta).
+
+Riesgo: un margen del 60% a 10x significa que el stop del 1% es el 10% del margen, es
+decir, cerca del 6% de la billetera por operación con stop, y los stops consecutivos se
+componen sobre un saldo menor. El otro 40% queda libre para comisiones y reentrada. Por
+debajo de 50 USDT libres el mínimo de 30 USDT es más del 60% (con 35 USDT es el 86%), y
+el bot simplemente no abrirá si no puede financiar el margen más la comisión: mantén la
+billetera con 50 USDT o más para que la regla funcione como se espera.

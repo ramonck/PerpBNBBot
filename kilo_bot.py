@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.request import urlopen
 import os
@@ -7,7 +8,7 @@ from kilo_chain import (
     W, U, B, P, K, M, O, SIZE, WEI, PRODUCT, read, rpc, tx, rawcall,
     estimate, bnb, usdt, position, fee, request_index, request_active, validate_wallet, rpc_request,
 )
-from kilo_signals import Candle, STEP, ema_scalping, defer_conflicting_entries
+from kilo_signals import Candle, STEP, ema_scalping, defer_conflicting_entries, desired_side, ut_bot_state
 
 TRIGGER = '0x256035e9099c266f2a9bd3bdebc4c3f5a623eaeb'
 BOOK = '0x746c180268825b52fc5ea8057ecf3768037692e2'
@@ -69,16 +70,23 @@ def funded_amount(margin, leverage, rate):
 
 
 def signal():
-    url = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit=502'
+    # 1500 candles: the EMA uses the last 500, the UT Bot 30m timing needs the
+    # longer history for its ATR-300 warmup (600 closed 15m candles minimum).
+    url = 'https://fapi.asterdex.com/fapi/v3/klines?symbol=BNBUSDT&interval=15m&limit=1500'
     with urlopen(url, timeout=7) as response:
         rows = json.load(response)
     cutoff = int(time.time() * 1000) // STEP * STEP
-    candles = [Candle(row[6]+1, *map(float, row[1:6])) for row in rows if row[6]+1 <= cutoff][-500:]
-    if (len(candles) != 500 or candles[-1].time != cutoff
+    candles = [Candle(row[6]+1, *map(float, row[1:6])) for row in rows if row[6]+1 <= cutoff]
+    if (len(candles) < 1300 or candles[-1].time != cutoff
             or any(b.time-a.time != STEP for a,b in zip(candles, candles[1:]))):
         raise RuntimeError('15-minute candle history is incomplete')
-    return list(defer_conflicting_entries(candles, ema_scalping(
-        candles, trend_confirm_short_exit=True)))[-1]
+    window = candles[-500:]
+    point = list(defer_conflicting_entries(window, ema_scalping(
+        window, confirmation_bars=2, trend_confirm_short_exit=True)))[-1]
+    ut = ut_bot_state(candles)
+    if not ut:
+        raise RuntimeError('UT Bot 30m history is incomplete')
+    return replace(point, ut_side=ut)
 
 
 def mark():
@@ -142,6 +150,12 @@ class Bot:
         self.margin_ok = self.margin >= DOCUMENTED_MIN_MARGIN or args.allow_below_documented_min_margin
         self.leverage = int(args.leverage * SIZE)
         self.stop_bps = args.stop_bps
+        # Move the native stop to the entry price once the trade is this many bps
+        # in profit (0 disables). UT timing gates entries/exits on the 30m wave.
+        self.breakeven_bps = getattr(args, 'breakeven_bps', 100)
+        if not 0 <= self.breakeven_bps < 10000:
+            raise RuntimeError('Invalid --breakeven-bps: use 0 (off) to 9999')
+        self.ut_timing = not getattr(args, 'no_ut_timing', False)
         self.reserve = int(args.reserve_bnb * WEI)
         self.auto_gas = args.auto_gas
         self.gas_threshold = int(args.gas_threshold_bnb * WEI)
@@ -173,6 +187,42 @@ class Bot:
             self.signer = Account.from_key(key)
             if self.signer.address.lower() != W:
                 raise RuntimeError('Unexpected wallet')
+
+    def desired(self, point=None):
+        """Side the strategy wants held now: EMA trend while UT agrees, else flat."""
+        point = point or self.point
+        if point is None:
+            return 0
+        return desired_side(point) if getattr(self, 'ut_timing', True) else point.side
+
+    def set_entry_block(self, side, reason):
+        if side:
+            self.state['entry_block'] = dict(side=side, reason=reason, time=now())
+
+    def refresh_entry_block(self):
+        """Migrate legacy state and clear an entry block whose wait is over.
+
+        A stop block clears once the desired state passes through flat or flips;
+        a manual-close block clears once the EMA side changes. State written by
+        the old rule (entered/side, flat, no block) is treated as a stop block on
+        that side, so an upgrade never re-enters a side the old bot had closed.
+        """
+        if not self.state.get('strategy_v2'):
+            if (not self.pos and self.state.get('entered') and self.state.get('side')
+                    and 'entry_block' not in self.state):
+                self.set_entry_block(self.state['side'], 'stop')
+            self.state['strategy_v2'] = True
+            self.persist()
+        block = self.state.get('entry_block')
+        if not block or self.point is None:
+            return
+        if block.get('reason') == 'manual':
+            clear = bool(self.point.side) and self.point.side != block['side']
+        else:
+            clear = self.desired() != block['side']
+        if clear:
+            del self.state['entry_block']
+            self.persist()
 
     def entry_margin(self):
         """Margin for the next entry: the configured minimum, or the dynamic share when larger."""
@@ -241,6 +291,9 @@ class Bot:
              leverage=self.leverage, margin_note=self.margin_note(), price=self.price,
              stop_bps=self.stop_bps, position=self.pos, usdt=self.balance,
              trend=None if self.point is None else self.point.side,
+             ut_side=None if self.point is None else self.point.ut_side,
+             desired=None if self.point is None else self.desired(),
+             entry_block=self.state.get('entry_block'), breakeven=self.state.get('breakeven'),
              ema_flip=ema_flip(self.pos, self.point, int(time.time()*1000)//STEP*STEP),
              position_observed=self.position_observed, history=self.state.get('history', [])[-10:],
              pending={k:order[k] for k in ('step','hash','index','reason') if k in order},
@@ -282,17 +335,104 @@ class Bot:
                                   start=int(receipt['blockNumber'],16))
         self.persist()
 
+    def register_breakeven_stop(self, receipt, order):
+        """Adopt the breakeven stop from its creation event; queue the old stop
+        for cancellation. The new stop is created first so the position is never
+        left without a native stop while the move settles."""
+        stops = [log for log in receipt['logs'] if log['address'].lower() == BOOK
+                 and log['topics'][:2] == [topic(CREATE_STOP), WALLET_TOPIC]]
+        if len(stops) != 1:
+            raise RuntimeError('Breakeven receipt lacks a unique native stop order')
+        index, product_id, margin, long, trigger, above, *_ = words(stops[0])
+        if (product_id, margin, bool(long), trigger, bool(above)) != (
+                PRODUCT, order['margin'], order['long'], order['trigger'], not order['long']):
+            raise RuntimeError('Breakeven stop event differs from the order')
+        old = self.state.get('stop') or {}
+        if old.get('index') is not None and old['index'] != index:
+            extra = self.state.setdefault('extra_stops', [])
+            if old['index'] not in extra:
+                extra.append(old['index'])
+        self.state['stop'] = dict(index=index, price=trigger,
+                                  start=int(receipt['blockNumber'],16))
+        self.state['breakeven'] = dict(open_tx=order.get('open_tx'), price=trigger, done=True,
+                                       old_index=old.get('index'), old_price=old.get('price'),
+                                       old_start=old.get('start'))
+        self.persist()
+        print(f'{now()} Breakeven stop active at {trigger / SIZE}', flush=True)
+
+    def cancel_extra_stop(self):
+        """Cancel one replaced stop (left over from a breakeven move), if any.
+
+        Returns True when a cancellation was submitted. Runs before signal
+        decisions so a leftover order never blocks a reversal entry for long.
+        """
+        extra = self.state.get('extra_stops') or []
+        while extra and not stop_order(extra[0])[0]:
+            extra.pop(0)   # already gone (executed or cancelled): nothing to do
+            self.state['extra_stops'] = extra
+            self.persist()
+        if not extra:
+            return False
+        self.submit('cancel_stop', tx(BOOK, 'cancelDecreaseOrder(uint256)',
+                    ['uint256'], [extra[0]]), index=extra[0], extra=True)
+        return True
+
+    def maybe_breakeven(self, sign):
+        """Move the native stop to the entry price once far enough in profit.
+
+        Returns a status phase when it acted (or is waiting on BNB), else None.
+        """
+        bps = getattr(self, 'breakeven_bps', 100)
+        if not bps or not self.pos or self.price is None:
+            return None
+        entry = self.pos['price']
+        if sign * (self.price - entry) * 10000 < entry * bps:
+            return None
+        opened = self.state.get('last_open') or {}
+        open_tx = opened.get('tx') if opened.get('price') == entry else None
+        done = self.state.get('breakeven') or {}
+        failed = self.state.get('breakeven_failed') or {}
+        if (done.get('done') and done.get('open_tx') == open_tx and done.get('price') == entry) \
+                or failed.get('open_tx') == open_tx and failed:
+            return None
+        _, stop_fee = stop_fees()
+        types = ['uint256', 'uint256', 'bool', 'uint256', 'bool', 'uint256', 'bytes']
+        values = [PRODUCT, self.pos['margin'], self.pos['long'], entry,
+                  not self.pos['long'], stop_fee, bytes(1)]
+        try:
+            self.submit('breakeven_stop',
+                        tx(BOOK, 'createDecreaseOrderV3(' + ','.join(types) + ')',
+                           types, values, stop_fee),
+                        reason='Breakeven stop', long=self.pos['long'], trigger=entry,
+                        margin=self.pos['margin'], open_tx=open_tx)
+        except RuntimeError as error:
+            if 'Insufficient BNB' not in str(error):
+                raise
+            # The original stop stays live; retry when the wallet is topped up
+            # instead of failing every cycle.
+            return 'Breakeven stop waiting: insufficient BNB, original stop remains active'
+        return 'Breakeven stop requested at entry price'
+
     def inspect_close(self, order=None, start=None):
         stop = self.state.get('stop')
         fill = None
         if order:
             fill = next((log for log in matching_logs(K,(EXECUTE_CLOSE,),start)
                          if words(log)[0] == PRODUCT and words(log)[5] == order['index']), None)
-        if fill is None and stop:
+        # The tracked stop, plus the stop it replaced at breakeven: either may be
+        # the one that executed if both were briefly live in the book.
+        candidates = [stop] if stop else []
+        breakeven = self.state.get('breakeven') or {}
+        if breakeven.get('old_index') is not None:
+            candidates.append(dict(index=breakeven['old_index'], price=breakeven['old_price'],
+                                   start=breakeven.get('old_start') or 0))
+        for candidate in candidates:
+            if fill is not None:
+                break
             fill = next((log for log in matching_logs(BOOK,(EXECUTE_STOP, EXECUTE_STOP_V3),
-                                                    max(start or 0, stop['start']))
-                         if words(log)[:2] == [stop['index'],PRODUCT]
-                         and words(log)[4] == stop['price']
+                                                    max(start or 0, candidate.get('start') or 0))
+                         if words(log)[:2] == [candidate['index'],PRODUCT]
+                         and words(log)[4] == candidate['price']
                          and words(log)[3] == int(self.state['last_open']['long'])), None)
         if fill is None:
             raise RuntimeError('Awaiting confirmed KiloEx closing event')
@@ -316,11 +456,15 @@ class Bot:
         credit = transfers[0] if len(transfers) == 1 else 0
         entry_cost = self.state.get('last_open', {}).get('cost')
         native = fill['address'].lower() == BOOK
+        breakeven = self.state.get('breakeven') or {}
+        reason = order['reason'] if not native else (
+            'Breakeven stop' if breakeven.get('done') and words(fill)[4] == breakeven.get('price')
+            else 'Native stop loss')
         return dict(time=datetime.fromtimestamp(int(block['timestamp'],16), timezone.utc).isoformat(),
                     tx=fill_hash, open_tx=self.state.get('last_open', {}).get('tx'),
                     credit=credit, cost=entry_cost,
                     pnl=None if entry_cost is None or not credit else credit-entry_cost,
-                    confirmed=bool(credit), reason='Native stop loss' if native else order['reason'],
+                    confirmed=bool(credit), reason=reason,
                     fill_price=words(fill)[7] if native else None)
 
     def record_close(self, order=None, start=None):
@@ -330,6 +474,16 @@ class Bot:
             self.log_history('open', opened)
         self.state['last_close'] = close
         self.log_history('close', close)
+        # After a stop (or a manual close) the same side stays blocked until the
+        # signal resets; bounce exits and EMA reversals may re-enter.
+        side = 1 if (opened or {}).get('long') else -1
+        if close['reason'] in ('Native stop loss', 'Breakeven stop', 'Stop loss'):
+            self.set_entry_block(side, 'stop')
+        elif close['reason'] == 'Manual close':
+            self.set_entry_block(side, 'manual')
+        self.state.pop('manual_position', None)
+        self.state.pop('breakeven', None)
+        self.state.pop('breakeven_failed', None)
         if not close['confirmed']:
             self.state['blocked'] = 'Close recorded but a unique USDT payout could not be verified'
         self.persist()
@@ -344,7 +498,18 @@ class Bot:
             return True
         self.log_cost(order, receipt)
         if int(receipt['status'],16) != 1:
-            self.state['blocked'] = f'{step} reverted: {order["hash"]}'
+            if step == 'breakeven_stop':
+                # The original stop still protects the position; do not retry the
+                # move for this trade and do not block the bot over it.
+                self.state['breakeven_failed'] = dict(open_tx=order.get('open_tx'), tx=order['hash'],
+                                                      time=now())
+                print(f'{now()} Breakeven stop creation reverted; keeping the original stop', flush=True)
+            elif step == 'cancel_stop' and order.get('extra'):
+                # A replaced stop that refuses to cancel is retried next cycle; the
+                # breakeven stop is already live, so this never blocks trading.
+                print(f'{now()} Replaced stop cancellation reverted; will retry', flush=True)
+            else:
+                self.state['blocked'] = f'{step} reverted: {order["hash"]}'
         elif step == 'swap':
             if self.balance != order['target']:
                 self.state['blocked'] = 'USDT swap balance differs from exact output'
@@ -359,7 +524,13 @@ class Bot:
         elif step == 'cancel_stop':
             if stop_order(order['index'])[0]:
                 raise RuntimeError('Native stop cancellation is not confirmed')
-            self.state.pop('stop',None)
+            if order.get('extra'):
+                extra = self.state.get('extra_stops') or []
+                self.state['extra_stops'] = [index for index in extra if index != order['index']]
+            else:
+                self.state.pop('stop',None)
+        elif step == 'breakeven_stop':
+            self.register_breakeven_stop(receipt, order)
         elif step in ('open','close'):
             direction = 'increase' if step == 'open' else 'decrease'
             if step == 'open' and not self.state.get('stop'):
@@ -381,6 +552,14 @@ class Bot:
                     self.state['entered'] = True
                     self.state['side'] = 1 if self.pos['long'] else -1
                     self.state.pop('reversal', None)
+                    self.state.pop('breakeven', None)
+                    self.state.pop('breakeven_failed', None)
+                    if order.get('reason') == 'Manual open':
+                        # A manual position holds through UT bounces; the EMA flip
+                        # reversal and the breakeven move still apply to it.
+                        self.state['manual_position'] = dict(open_tx=order['hash'], side=self.state['side'])
+                    else:
+                        self.state.pop('manual_position', None)
             else:
                 if self.pos:
                     self.state['blocked'] = 'Keeper did not confirm a full close'
@@ -500,13 +679,19 @@ class Bot:
             self.status('Holding existing KiloEx order')
             return
         if not self.pos and not check and self.state.get('stop'):
-            stop = self.state['stop']
             last_open = self.state.get('last_open', {}).get('time','')
             last_close = self.state.get('last_close', {}).get('time','')
             if last_open > last_close:
                 self.record_close()
                 if self.state.get('blocked'):
                     raise RuntimeError(self.state['blocked'])
+        # A stop replaced at breakeven is cancelled before any signal decision,
+        # whether the position is still open or already flat.
+        if not check and self.cancel_extra_stop():
+            self.status('Cancelling replaced native stop')
+            return
+        if not self.pos and not check and self.state.get('stop'):
+            stop = self.state['stop']
             if stop_order(stop['index'])[0]:
                 self.submit('cancel_stop',tx(BOOK,'cancelDecreaseOrder(uint256)',
                             ['uint256'],[stop['index']]),index=stop['index'])
@@ -541,6 +726,9 @@ class Bot:
         if self.point is None or cutoff != self.point.time:
             self.point = signal()
         side = self.point.side
+        desired = self.desired()
+        if not check:
+            self.refresh_entry_block()
         manual = None if check else self.manual_command()
         if manual and manual['action'] == 'close':
             if not self.pos:
@@ -564,7 +752,8 @@ class Bot:
             self.persist()
         if check:
             print(json.dumps(dict(position=self.pos, margin=self.margin, next_margin=self.entry_margin(), leverage=self.leverage,
-                usdt=self.balance, bnb=bnb(), price=self.price, signal=side, margin_note=self.margin_note(),
+                usdt=self.balance, bnb=bnb(), price=self.price, signal=side, ut_side=self.point.ut_side,
+                desired=desired, margin_note=self.margin_note(),
                 execution_fee=fee(), native_stop_fees=stop_fees(), stop_breached=stopped)))
             return
         if self.pos:
@@ -587,10 +776,23 @@ class Bot:
                 if self.order('close', self.pos['long'], 'EMA reversal'):
                     self.status('EMA reversal: closing position before opposite entry')
                 return
+            if (getattr(self, 'ut_timing', True) and not self.state.get('manual_position')
+                    and side == sign and desired == 0):
+                # Countertrend bounce: the EMA trend is intact but the UT wave
+                # turned against it. Close and wait flat; re-entry on the same
+                # side is allowed as soon as UT realigns (no entry block).
+                if self.order('close', self.pos['long'], 'UT bounce exit'):
+                    self.status('UT bounce exit: closing until UT realigns with the EMA trend')
+                return
             if not native_live:
                 self.order('close',self.pos['long'],'Native protection missing')
                 self.status('Closing position without verified native protection')
                 return
+            if desired == sign or self.state.get('manual_position'):
+                phase = self.maybe_breakeven(sign)
+                if phase:
+                    self.status(phase)
+                    return
             self.status('Holding existing position; native stop remains active')
             return
         if self.state.get('last_open') and not self.state.get('last_close'):
@@ -610,16 +812,18 @@ class Bot:
             if waiting:
                 self.status(f'EMA reversal: {waiting}')
                 return
-            side = self.point.side
         wanted = self.state.get('manual_open')
         if wanted and (time.time() - wanted['requested'] > MANUAL_MAX_AGE * 3 or wanted['side'] != side):
             self.state.pop('manual_open')
             self.persist()
             wanted = None
             print(f'{now()} Manual open dropped: expired or EMA side changed', flush=True)
+        # A manual open follows the EMA side alone; every other entry needs the
+        # desired state (EMA trend with UT timing aligned, unless disabled).
+        entry_side = wanted['side'] if wanted else desired
         if not wanted:
-            if not side or (self.state.get('entered') and
-                           (side == self.state.get('side') or not self.point.allow_open)):
+            block = self.state.get('entry_block') or {}
+            if not entry_side or block.get('side') == entry_side or not self.point.allow_open:
                 self.status('Flat, waiting for fresh trend')
                 return
             if self.point.time == self.state.get('entry_signal'):
@@ -642,7 +846,7 @@ class Bot:
             self.status('USDT approval requested')
             return
         reason = 'Manual open' if wanted else 'EMA reversal' if self.state.get('reversal') else 'EMA trend'
-        if self.order('open', side == 1, reason):
+        if self.order('open', entry_side == 1, reason):
             if wanted:
                 self.state.pop('manual_open', None)
                 self.persist()
@@ -657,7 +861,7 @@ class Bot:
         if (not closed or closed.get('open_tx') != reversal.get('open_tx')
                 or closed.get('time', '') < reversal['requested'] or not closed.get('confirmed')):
             return 'waiting for verified close settlement'
-        if self.state.get('stop'):
+        if self.state.get('stop') or self.state.get('extra_stops'):
             return 'waiting for leftover native stop cancellation'
         if entry_blocked():
             return 'waiting until position, pending requests and orders are clear'
@@ -667,8 +871,15 @@ class Bot:
             fresh = self.point = signal()
         if fresh.side != reversal['side'] or fresh.time < reversal['signal_time']:
             self.state.pop('reversal')
+            # The EMA flipped back to the side just closed: wait for a fresh
+            # trend change instead of immediately re-entering it.
+            self.set_entry_block(fresh.side, 'manual')
             self.persist()
             return 'cancelled, signal no longer valid after the close'
+        if self.desired(fresh) != reversal['side']:
+            # UT timing has not aligned with the new trend yet; the reversal
+            # stays armed and opens when it does.
+            return 'waiting for UT Bot alignment'
         if not fresh.allow_open:
             return 'waiting for deferred entry window'
         return None
@@ -687,11 +898,18 @@ def ema_flip(pos, point, cutoff):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--margin-usdt', type=D, default=D('10'))
-    parser.add_argument('--margin-pct', type=D, default=D('0'),
-                        help='Size each new entry at this %% of free USDT (0 = off); --margin-usdt is the minimum')
+    parser.add_argument('--margin-usdt', type=D, default=D('30'),
+                        help='Minimum margin per entry in USDT (default 30)')
+    parser.add_argument('--margin-pct', type=D, default=D('60'),
+                        help='Size each new entry at this %% of free USDT (default 60, 0 = off); '
+                             '--margin-usdt is the minimum')
     parser.add_argument('--leverage', type=D, default=D('10'))
     parser.add_argument('--stop-bps', type=int, default=100)
+    parser.add_argument('--breakeven-bps', type=int, default=100,
+                        help='Move the native stop to the entry price after this many bps '
+                             'in profit (default 100; 0 disables)')
+    parser.add_argument('--no-ut-timing', action='store_true',
+                        help='Enter/hold on the EMA trend alone, without UT Bot 30m timing')
     parser.add_argument('--reserve-bnb', type=D, default=D('0.005'))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check', action='store_true', help='Read-only, no key required')

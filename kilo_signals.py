@@ -150,6 +150,77 @@ class Signal:
     short_exit_confirmed: bool = False
     allow_open: bool = True
     deferred_from: int | None = None
+    ut_side: int = 0
+
+
+def desired_side(point):
+    """Position the strategy wants: the EMA trend side, but only while the UT Bot
+    30m timing agrees with it; flat on countertrend bounces."""
+    return point.side if point.side and point.side == point.ut_side else 0
+
+
+def _atr_series(candles, period):
+    trs = []
+    for i, candle in enumerate(candles):
+        previous_close = candles[i - 1].close if i else candle.close
+        trs.append(max(candle.high - candle.low, abs(candle.high - previous_close),
+                       abs(candle.low - previous_close)))
+    if period == 1:
+        return trs
+    if len(candles) < period:
+        return [None] * len(candles)
+    out = [None] * len(candles)
+    value = sum(trs[:period]) / period
+    out[period - 1] = value
+    for i in range(period, len(candles)):
+        value = (value * (period - 1) + trs[i]) / period
+        out[i] = value
+    return out
+
+
+def ut_bot_series(candles):
+    """UT Bot 2026 state (1 long, -1 short, 0 warming up) per closed 15m candle.
+
+    Dual engine on 30m candles aggregated from the 15m ones: the buy side trails
+    with Key 2 / ATR 300, the sell side with Key 2 / ATR 1. The state persists
+    until the close crosses the trailing line; it needs 300 closed 30m candles
+    (600 of 15m) before the first state exists.
+    """
+    half_hour = []
+    for i in range(1, len(candles)):
+        if candles[i].time % (2 * STEP) == 0 and candles[i].time - candles[i - 1].time == STEP:
+            a, b = candles[i - 1], candles[i]
+            half_hour.append(Candle(b.time, a.open, max(a.high, b.high),
+                                    min(a.low, b.low), b.close, a.volume + b.volume))
+    buy, sell = _atr_series(half_hour, 300), _atr_series(half_hour, 1)
+    state, stop, states = 0, None, {}
+    for i, candle in enumerate(half_hour):
+        if buy[i] is None:
+            continue
+        if state == 0:
+            state, stop = 1, candle.close - 2 * sell[i]
+        elif state == 1:
+            stop = max(stop, candle.close - 2 * sell[i])
+            if candle.close < stop:
+                state, stop = -1, candle.close + 2 * buy[i]
+        else:
+            stop = min(stop, candle.close + 2 * buy[i])
+            if candle.close > stop:
+                state, stop = 1, candle.close - 2 * sell[i]
+        states[candle.time] = state
+    # Carry the last 30m state over the 15m candles that follow it.
+    series, current = {}, 0
+    for candle in candles:
+        current = states.get(candle.time, current)
+        series[candle.time] = current
+    return series
+
+
+def ut_bot_state(candles):
+    """UT Bot 2026 state at the last closed candle (0 while warming up)."""
+    if not candles:
+        return 0
+    return ut_bot_series(candles)[candles[-1].time]
 
 def hourly_trend(candles):
     hour = 4 * STEP
